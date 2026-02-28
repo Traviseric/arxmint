@@ -16,11 +16,11 @@ export {
   type RemoteSignerConfig,
   validateRemoteSignerConfig,
   validateRemoteSignerEnv,
-} from "./lightning-validator.ts";
+} from "./lightning-validator";
 import {
   type RemoteSignerConfig,
   validateRemoteSignerConfig,
-} from "./lightning-validator.ts";
+} from "./lightning-validator";
 
 /** L402 challenge parsed from a 402 response */
 interface L402Challenge {
