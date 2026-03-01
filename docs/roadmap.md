@@ -1,6 +1,6 @@
 # ArxMint — Implementation Roadmap
 
-**Version:** 3.0 — February 28, 2026
+**Version:** 3.1 — February 28, 2026
 **Informed by:** 7 research documents cross-referenced in `docs/research-crossref.md` + 6 deep research studies in `docs/research/`
 **Canonical spec:** `docs/spec.md` (all `Spec §X` references point here)
 **Overnight tasks:** `OVERNIGHT_TASKS.md` (concrete implementation tasks derived from this roadmap)
@@ -19,6 +19,7 @@ Phase B: Payments      (L402 + NUT-24 + SDK)            ✅ CODE COMPLETE
 Phase C: Infrastructure (Caddy + monitoring + backup)   ✅ CODE COMPLETE
 Phase D: E2E Testing   (regtest stack + 22 test flows)  ✅ CODE COMPLETE
 Phase E: Hardening     (rate limit, health, caps, CI)   ✅ CODE COMPLETE
+Phase F: Deploy Polish (infra gaps from audit)           🔴 10 ITEMS
 ═══════════════════════════════════════════════════════
 PRODUCTION READINESS GATE → testnet VPS deployment pending (human)
 ═══════════════════════════════════════════════════════
@@ -153,7 +154,7 @@ Six deep research studies in `docs/research/` resolved all previously open archi
 ## Path to Working Product
 
 What's needed to go from "beautiful prototype" to "production system that handles real money."
-Research-informed — every decision below is locked. See `OVERNIGHT_TASKS.md` for the concrete task list (39 tasks).
+Research-informed — every decision below is locked. See `OVERNIGHT_TASKS.md` for the concrete task list (39 tasks complete + 10 Phase F deploy polish items).
 **E2E verification:** `docs/E2E_TESTING.md` — 8 layers, 22 test flows ensuring the full system works end-to-end.
 
 ### Phase A: Foundation — Database + Vault + Auth
@@ -219,6 +220,41 @@ Research-informed — every decision below is locked. See `OVERNIGHT_TASKS.md` f
 11. **CI/CD pipeline** — GitHub Actions: lint → build → unit tests → E2E tests (regtest Docker). Deploy to testnet on `main` push. Deploy to mainnet on tagged release only. Deployment requires passing all tests.
 12. **Incident response** — Runbook: what to do when LND goes down, mint stops responding, federation loses quorum, backup fails, disk fills up. Alert routing: Grafana → email/SMS. Rollback: `docker compose down && docker compose up` with previous image tag.
 
+### Phase F: Deployment Polish — Infrastructure Audit Gaps
+
+**Goal:** Close all gaps found by infrastructure audit before passing the Production Readiness Gate. Code is complete — these are config, ops, and cleanup items.
+**Source:** Post-build infrastructure audit (Feb 28, 2026)
+
+1. **Grafana dashboard JSON** — `docker/grafana/dashboards/` has the provisioning config but no actual dashboard `.json` file. Grafana starts with an empty folder. Create panels for: LND channel balance, payment success rate, container uptime, Cashu mint token count, Prometheus scrape health, disk usage.
+   **File:** Create `docker/grafana/dashboards/arxmint-overview.json`
+
+2. **Incident response contact list** — `docs/INCIDENT_RESPONSE.md` §11 has placeholder rows. Must be filled with real names, phones, and escalation paths before pilot.
+   **File:** `docs/INCIDENT_RESPONSE.md`
+
+3. **Docker log rotation** — Container logs can grow unbounded. No `log-opts` configured in `docker-compose.yml` or Docker daemon. Add `max-size: 50m`, `max-file: 3` to all services.
+   **File:** `docker-compose.yml`
+
+4. **CI image push to registry** — Current CI runs lint/type-check/build/test but never pushes a Docker image. Incident response rollback procedure references `ghcr.io/arxmint/arxmint:v1.2.3` which doesn't exist. Add ghcr.io push step on tagged releases.
+   **File:** `.github/workflows/ci.yml`
+
+5. **Systemd service for channel backup watcher** — `DEPLOY.md` mentions adding the watcher as a systemd service but provides no `.service` file. Create it so the watcher survives reboots.
+   **File:** Create `docker/arxmint-channel-backup.service`
+
+6. **Channel backup watcher path** — `scripts/watch_channel_backup.sh` defaults to `mainnet/channel.backup`. For testnet pilot, operator must set `LND_DATA_DIR` or the script watches a nonexistent file. Fix default to use `$NETWORK` env var.
+   **File:** `scripts/watch_channel_backup.sh`
+
+7. **Remove duplicate rate limiter** — `lib/rate-limiter.ts` (uses `setInterval`, not Edge-compatible) is unused. `lib/rate-limit.ts` is the active one used by middleware. Delete the dead file.
+   **File:** Delete `lib/rate-limiter.ts`
+
+8. **LND auto-unlock** — After every container restart, LND wallet requires manual `lncli unlock`. DEPLOY.md notes this but provides no solution. Add password file mount as Docker secret for unattended restarts.
+   **File:** `docker-compose.yml`, `DEPLOY.md`
+
+9. **DR drill execution** — `docs/DR_DRILL.md` drill log table is empty. The document itself requires a passing drill before accepting mainnet funds. Must be run on testnet.
+   **File:** `docs/DR_DRILL.md` (log results after execution)
+
+10. **Prisma version** — Migration output shows Prisma 5.22.0 with upgrade notice to 7.4.2. Current version works. Optional upgrade, not blocking.
+    **File:** `package.json`
+
 ### Blocked Items (Waiting on Upstream)
 
 - **Ark SDK**: No production SDK available. `lib/ark-sdk.ts` is stub mode. Track `@arkade-os/sdk` release.
@@ -231,7 +267,7 @@ Research-informed — every decision below is locked. See `OVERNIGHT_TASKS.md` f
 
 ## Production Readiness Gate
 
-**Everything below must be true before accepting real mainnet funds.** This is the exit criteria for Phases A–E. Phase 4 (Citadel) begins after this gate passes.
+**Everything below must be true before accepting real mainnet funds.** This is the exit criteria for Phases A–F. Phase 4 (Citadel) begins after this gate passes.
 
 ### Data Safety
 - [ ] Postgres persists communities, merchants, transactions, auth sessions
@@ -260,11 +296,14 @@ Research-informed — every decision below is locked. See `OVERNIGHT_TASKS.md` f
 ### Infrastructure
 - [ ] All services on internal Docker network; only Caddy exposes 80/443
 - [ ] Caddy serving HTTPS with auto-renewing certificates
-- [ ] Prometheus scraping all services; Grafana dashboards showing data
+- [ ] Prometheus scraping all services; Grafana dashboards showing data (Phase F.1)
 - [ ] Alerts configured for: disk >70%, container restarts, LND unhealthy, federation quorum loss
 - [ ] Health check endpoint (`/api/health`) returns real service status
 - [ ] Structured JSON logging on all services
 - [ ] Security headers (CSP, HSTS, X-Frame-Options) in place
+- [ ] Docker log rotation configured on all services (Phase F.3)
+- [ ] CI pushes Docker images to ghcr.io on tagged releases (Phase F.4)
+- [ ] LND auto-unlock via password file for unattended restarts (Phase F.8)
 
 ### Testing
 - [ ] All unit tests pass (`npm test`)
@@ -275,10 +314,12 @@ Research-informed — every decision below is locked. See `OVERNIGHT_TASKS.md` f
 
 ### Operations
 - [ ] docs/DEPLOY.md written and followed for testnet deploy
-- [ ] Incident response runbook exists
-- [ ] Rollback procedure documented and tested
+- [ ] Incident response runbook exists with filled contact list (Phase F.2)
+- [ ] Rollback procedure documented and tested (requires ghcr.io images — Phase F.4)
 - [ ] Single-host federation trust statement published (see `docs/TRUST_STATEMENT.md`)
 - [ ] Mainnet migration plan documented (when to split guardians)
+- [ ] Channel backup watcher running as systemd service (Phase F.5)
+- [ ] Disaster recovery drill executed and logged (Phase F.9)
 
 ---
 
@@ -555,7 +596,7 @@ These items are intentionally tracked outside active delivery phases. Promote to
 
 ## Phase 4: Citadel — Pilot Launch + Growth
 
-**Prerequisite:** Production Readiness Gate passed. All Phases A–E complete.
+**Prerequisite:** Production Readiness Gate passed. All Phases A–F complete.
 **Goal:** Launch the Longmont pilot, secure grants, then replicate.
 **Research drivers:** Doc 7 (grant templates, BCE patterns, pilot-to-scale)
 
@@ -621,7 +662,7 @@ Grant applications can begin before the pilot is live — prototype + roadmap + 
 
 ```
 ═══════════════════════════════════════════════════════════════
-  PRODUCTION PATH (Phases A–E → Gate → Pilot)
+  PRODUCTION PATH (Phases A–F → Gate → Pilot)
 ═══════════════════════════════════════════════════════════════
 
 Phase A (Foundation)      Phase B (Payments)      Phase C (Infrastructure)
@@ -634,6 +675,11 @@ Phase A (Foundation)      Phase B (Payments)      Phase C (Infrastructure)
                           Phase E (Production Hardening)
                            Rate limit, health checks,
                            value caps, CI/CD, testnet
+                                 │
+                          Phase F (Deploy Polish)
+                           Grafana dashboard, log rotation,
+                           CI image push, LND auto-unlock,
+                           systemd services, DR drill
                                  │
                     ╔════════════════════════════╗
                     ║  PRODUCTION READINESS GATE ║
@@ -664,7 +710,7 @@ Phase 2 (Spire) ─────────────────────�
     └── 2.5 NUT-26 ──→ 3.6 Numo NFC
 
 Phase 4 (Citadel) depends on:
-    - Production Readiness Gate passed (Phases A–E)
+    - Production Readiness Gate passed (Phases A–F)
     - Phase 0 complete (security)
     - Phase 1.3 + 1.4 (metrics + merchants)
     - Phase 2.7 (monitoring config)
@@ -722,6 +768,12 @@ Every roadmap item traces back to at least one research document.
 | **Hardening: Value caps** | | | | | | | | — |
 | **Hardening: CI/CD** | | | | | | | | — |
 | **Hardening: Incident response** | | | | | | | | #2 |
+| **Deploy Polish: Grafana dashboard** | | | X | | | | X | Audit |
+| **Deploy Polish: Docker log rotation** | | | | | | | | Audit |
+| **Deploy Polish: CI image push** | | | | | | | | Audit |
+| **Deploy Polish: Systemd backup svc** | | | | | | | | Audit |
+| **Deploy Polish: LND auto-unlock** | | | | | | | | Audit |
+| **Deploy Polish: DR drill execution** | | | | | | | | Audit, #2 |
 
 ---
 

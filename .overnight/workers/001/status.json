@@ -1,12 +1,12 @@
 {
   "lane": 1,
-  "status": "done",
-  "task_file": "C:\\code\\arxmint\\.overnight\\active",
+  "status": "working",
+  "task_file": "C:\\code\\te-btc\\arxmint\\.overnight\\active",
   "tasks_total": 0,
-  "tasks_completed": 1,
+  "tasks_completed": 0,
   "tasks_blocked": 0,
   "commits": [],
-  "started_at": "2026-02-28T07:07:21.578948",
-  "updated_at": "2026-02-28T07:09:12.486400",
+  "started_at": "2026-02-28T18:58:23.960969",
+  "updated_at": "2026-02-28T18:58:23.961104",
   "error": null
 }

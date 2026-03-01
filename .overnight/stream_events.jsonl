@@ -311,3 +311,13 @@
 {"ts": "2026-02-28T14:42:58.797113+00:00", "type": "box_complete", "box": "CONDUCTOR", "success": true, "next_box": "TASK_SYNTHESIZER", "duration_s": 195.5}
 {"ts": "2026-02-28T14:43:01.709927+00:00", "type": "progress", "total": 12, "fixed": 80, "remaining": 0, "phase": "audit", "stuck_rounds": 1, "status": "in_progress"}
 {"ts": "2026-02-28T14:43:02.155209+00:00", "type": "box_start", "box": "TASK_SYNTHESIZER", "phase": "audit", "round": 1}
+{"ts": "2026-03-01T01:26:15.164439+00:00", "type": "run_start", "run_id": "run_20260228_012348"}
+{"ts": "2026-03-01T01:26:15.910387+00:00", "type": "box_start", "box": "CONDUCTOR", "phase": "audit", "round": 1}
+{"ts": "2026-03-01T01:55:57.793302+00:00", "type": "run_start", "run_id": "run_20260228_012348"}
+{"ts": "2026-03-01T01:56:00.665765+00:00", "type": "box_start", "box": "CONDUCTOR", "phase": "audit", "round": 1}
+{"ts": "2026-03-01T01:58:22.348917+00:00", "type": "box_complete", "box": "CONDUCTOR", "success": true, "next_box": "WORKER", "duration_s": 141.1}
+{"ts": "2026-03-01T01:58:22.820501+00:00", "type": "progress", "total": 12, "fixed": 80, "remaining": 0, "phase": "audit", "stuck_rounds": 2, "status": "in_progress"}
+{"ts": "2026-03-01T01:58:23.292163+00:00", "type": "box_start", "box": "WORKER", "phase": "audit", "round": 1}
+{"ts": "2026-03-01T01:58:23.993895+00:00", "type": "worker_start", "lane": 1, "task": "active"}
+{"ts": "2026-03-01T01:58:39.580165+00:00", "type": "worker_start", "lane": 2, "task": "active"}
+{"ts": "2026-03-01T01:58:54.949591+00:00", "type": "worker_start", "lane": 3, "task": "active"}

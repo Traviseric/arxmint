@@ -13,10 +13,10 @@
 
 | Status | Count |
 |--------|-------|
-| Pending | 0 |
+| Pending | 10 |
 | In Progress | 0 |
 | Completed | 39 |
-| Total | 39 |
+| Total | 49 |
 
 ---
 
@@ -344,6 +344,66 @@ These must be done BEFORE the Longmont pilot accepts real money. See `docs/roadm
   - Emergency: how to freeze the mint (stop accepting deposits)
   - Contact list: who to call when things break
   - **Files:** new `docs/INCIDENT_RESPONSE.md`
+
+### Phase F — Deploy Polish (Infrastructure Audit Gaps)
+
+Source: Post-build infrastructure audit (Feb 28, 2026). These are config/ops/cleanup items — not new features. All must pass before Production Readiness Gate.
+
+- [ ] [P1] Create Grafana dashboard JSON (ID: 40)
+  - `docker/grafana/dashboards/arxmint.yaml` provisioning config exists but NO actual dashboard `.json`
+  - Grafana starts but the "ArxMint" dashboard folder is empty
+  - Create panels for: LND channel balance, payment success rate, container uptime, Cashu mint token count, Prometheus scrape health, disk usage
+  - **Files:** create `docker/grafana/dashboards/arxmint-overview.json`
+
+- [ ] [P1] Fill incident response contact list (ID: 41)
+  - `docs/INCIDENT_RESPONSE.md` §11 has placeholder rows — empty contact table
+  - Must have real names, phone numbers, and escalation paths before pilot launch
+  - **Files:** `docs/INCIDENT_RESPONSE.md`
+
+- [ ] [P1] Add Docker log rotation to all services (ID: 42)
+  - Container logs grow unbounded — no `log-opts` in `docker-compose.yml`
+  - Add `logging: { driver: json-file, options: { max-size: "50m", max-file: "3" } }` to all services
+  - **Files:** `docker-compose.yml`
+
+- [ ] [P1] Add CI Docker image push to ghcr.io (ID: 43)
+  - Current CI runs lint/type-check/build/test but never pushes a Docker image
+  - Incident response rollback references `ghcr.io/arxmint/arxmint:v1.2.3` — that image doesn't exist
+  - Add ghcr.io push step on tagged releases
+  - **Files:** `.github/workflows/ci.yml`
+
+- [ ] [P1] Create systemd service for channel backup watcher (ID: 44)
+  - `DEPLOY.md` mentions adding the watcher as systemd service but provides no `.service` file
+  - Must survive reboots and be managed by OS
+  - **Files:** create `docker/arxmint-channel-backup.service`
+
+- [ ] [P2] Fix channel backup watcher default path (ID: 45)
+  - `scripts/watch_channel_backup.sh` defaults to `mainnet/channel.backup`
+  - For testnet pilot, operator must set `LND_DATA_DIR` or script watches nonexistent file
+  - Fix default to derive from `$NETWORK` env var (testnet/mainnet)
+  - **Files:** `scripts/watch_channel_backup.sh`
+
+- [ ] [P2] Remove duplicate rate limiter file (ID: 46)
+  - `lib/rate-limiter.ts` (uses `setInterval`, not Edge-compatible) is unused
+  - `lib/rate-limit.ts` is the active one imported by `middleware.ts`
+  - Delete the dead file
+  - **Files:** delete `lib/rate-limiter.ts`
+
+- [ ] [P1] Add LND auto-unlock via password file (ID: 47)
+  - After every container restart, LND wallet requires manual `lncli unlock`
+  - Add Docker secret mount for wallet password file, configure `--wallet-unlock-password-file`
+  - Document security tradeoff in DEPLOY.md (convenience vs physical access risk)
+  - **Files:** `docker-compose.yml`, `DEPLOY.md`
+
+- [ ] [P0] Execute disaster recovery drill on testnet (ID: 48)
+  - `docs/DR_DRILL.md` drill log table is empty
+  - Document requires passing drill before accepting mainnet funds
+  - Run 3-phase drill: backup verification → full restore on fresh env → verification tests
+  - **Files:** `docs/DR_DRILL.md` (log results)
+
+- [ ] [P3] Upgrade Prisma to latest version (ID: 49)
+  - Currently on Prisma 5.22.0, upgrade notice shows 7.4.2 available
+  - Not blocking — current version works. Optional quality-of-life upgrade.
+  - **Files:** `package.json`
 
 ---
 
