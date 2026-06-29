@@ -33,16 +33,20 @@ export async function POST(request: NextRequest) {
             return NextResponse.json({ error: "Session not found" }, { status: 404 });
         }
 
-        // Usually, this endpoint would be called by LND after payment is confirmed.
-        // If it's not marked paid yet (e.g., demo test), we'll update it here.
+        // SECURITY: this endpoint is unauthenticated, so it must NEVER promote a
+        // session to "paid" itself. The status pollers (checkout/status/[id] and
+        // .../stream) verify the Lightning payment against LNbits/Phoenixd and mark
+        // the session "paid" BEFORE firing this webhook. A request for a session that
+        // is not already "paid" is therefore either premature or forged — refuse to
+        // fulfill, otherwise anyone who knows a sessionId triggers free fulfillment
+        // (Printful dropship, OpenBazaar, sat auto-forward) without paying.
         if (session.status !== "paid") {
-            const paidAt = new Date().toISOString();
-            await supabase
-                .from("checkout_sessions")
-                .update({ status: "paid", paid_at: paidAt })
-                .eq("id", sessionId);
-            session.status = "paid";
-            session.paid_at = paidAt;
+            logger.warn("webhook_rejected_unpaid_session", {
+                sessionId,
+                status: session.status,
+                merchantId: session.merchant_id,
+            });
+            return NextResponse.json({ error: "Session is not paid" }, { status: 409 });
         }
 
         // 2. If this payment is for the ArxMint Store, trigger OpenBazaar fulfillment webhook
@@ -78,7 +82,15 @@ export async function POST(request: NextRequest) {
                 }),
             };
 
-            const secret = process.env.ARXMINT_WEBHOOK_SECRET || "development_secret";
+            const secret = process.env.ARXMINT_WEBHOOK_SECRET;
+            if (!secret) {
+                logger.error("fulfillment_secret_missing", {
+                    sessionId,
+                    merchantId: session.merchant_id,
+                    secretVar: "ARXMINT_WEBHOOK_SECRET",
+                });
+                return NextResponse.json({ error: "Fulfillment misconfigured" }, { status: 500 });
+            }
             const hmac = crypto.createHmac("sha256", secret);
             hmac.update(JSON.stringify(payload));
             const signature = hmac.digest("hex");
@@ -114,6 +126,17 @@ export async function POST(request: NextRequest) {
         //    merchant-specific one is set.
         if (session.fulfillment_url) {
             const fulfillSecret = getFulfillmentSecret(session.merchant_id ?? "");
+            if (!fulfillSecret) {
+                // Fail closed: never sign a fulfillment webhook with a public default
+                // secret. Skip delivery and alert so the seam is fixed, not silently
+                // forged-signable. (Set ARXMINT_WEBHOOK_SECRET / per-merchant secret.)
+                logger.error("fulfillment_secret_missing", {
+                    sessionId,
+                    merchantId: session.merchant_id,
+                    fulfillmentUrl: session.fulfillment_url,
+                });
+                return NextResponse.json({ error: "Fulfillment misconfigured" }, { status: 500 });
+            }
 
             const fulfillPayload = {
                 id: `wdlv_bazaar_${sessionId.slice(0, 8)}`,
@@ -325,19 +348,19 @@ export async function POST(request: NextRequest) {
  * without affecting the others. ARXMINT_WEBHOOK_SECRET is the global fallback
  * for new merchants that haven't been given a dedicated secret yet.
  */
-function getFulfillmentSecret(merchantId: string): string {
+function getFulfillmentSecret(merchantId: string): string | null {
     if (merchantId === "seed-teneo") {
         return (
             process.env.ARXMINT_TENEO_WEBHOOK_SECRET ||
             process.env.ARXMINT_WEBHOOK_SECRET ||
-            "development_secret"
+            null
         );
     }
     // arxmint-store / Bazaar / catch-all
     return (
         process.env.ARXMINT_BAZAAR_WEBHOOK_SECRET ||
         process.env.ARXMINT_WEBHOOK_SECRET ||
-        "development_secret"
+        null
     );
 }
 
