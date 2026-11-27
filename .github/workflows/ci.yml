@@ -9,7 +9,7 @@ on:
 jobs:
   security:
     name: Security Scans
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       ARXMINT_SECURITY_GATE_MODE: ${{ vars.SECURITY_GATE_MODE }}
       ARXMINT_SECURITY_CANARY_BRANCHES: ${{ vars.SECURITY_CANARY_BRANCHES }}
@@ -88,7 +88,7 @@ jobs:
 
   lint:
     name: Lint
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [security]
     steps:
       - uses: actions/checkout@v4
@@ -107,7 +107,7 @@ jobs:
 
   type-check:
     name: Type Check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [security]
     steps:
       - uses: actions/checkout@v4
@@ -124,7 +124,7 @@ jobs:
 
   migration-verify:
     name: Migration Verify
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [security]
     services:
       postgres:
@@ -156,7 +156,7 @@ jobs:
 
   build-and-test:
     name: Build & Unit Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [security, migration-verify]
     steps:
       - uses: actions/checkout@v4
@@ -183,7 +183,7 @@ jobs:
 
   e2e:
     name: E2E Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [build-and-test]
     steps:
       - uses: actions/checkout@v4
@@ -234,7 +234,7 @@ jobs:
 
   load-smoke:
     name: Load Smoke Test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [build-and-test]
     # Non-blocking until baselines are established
     continue-on-error: true
@@ -269,7 +269,7 @@ jobs:
 
   container-build:
     name: Container Build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [build-and-test]
     permissions:
       contents: read

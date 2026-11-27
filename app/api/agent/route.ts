@@ -84,11 +84,10 @@ function getAgentWallet(): AgentWallet {
 async function checkPayment(
   request: NextRequest,
   serviceName: string
-): Promise<{
-  authenticated: boolean;
-  method: "l402" | "cashu" | "none" | "skip";
-  response402?: NextResponse;
-}> {
+): Promise<
+  | { authenticated: true; method: "l402" | "cashu" | "skip" }
+  | { authenticated: false; method: "l402" | "cashu" | "none"; response402?: NextResponse }
+> {
   // Explicit dev/test bypass — must be opted in, not on by default
   if (process.env.SKIP_PAYMENT_VERIFY === "true") {
     if (process.env.NODE_ENV === "production") {
@@ -222,12 +221,9 @@ export async function GET(request: NextRequest) {
   const payment = await checkPayment(request, service);
 
   // Cashu payment present but invalid/spent → 401
-  if (payment.response402) {
-    return payment.response402;
-  }
-
-  // No payment at all → 402 with NUT-24 + instructions
   if (!payment.authenticated) {
+    if (payment.response402) return payment.response402;
+    // No payment at all → 402 with NUT-24 + instructions
     const price = SERVICE_PRICES[service] || PAYWALL_CONFIG.priceSats;
     const config = { ...PAYWALL_CONFIG, priceSats: price };
     return NextResponse.json(
