@@ -133,7 +133,7 @@ export function computeRoutingAdvice(
 
 /** Get a complete network intelligence snapshot for the agent */
 export async function getNetworkIntel() {
-  const [stats, fees, tip, lnStats] = await Promise.all([
+  const [stats, fees, blockTip, lnStats] = await Promise.all([
     getMempoolStats(),
     getFeeEstimates(),
     getBlockTip(),
