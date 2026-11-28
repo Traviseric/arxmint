@@ -17,7 +17,7 @@ export const PROOF_ANCHOR_SCHEMA = 'proof-anchor/v1' as const;
 const SHA256_HEX = /^[0-9a-f]{64}$/i;
 const SAFE_SUBJECT = /^[A-Za-z0-9._:/-]{2,128}$/;
 
-export type ProofAnchorStatus = 'ots_submitted' | 'btc_confirmed' | 'local_signed_commitment';
+export type ProofAnchorStatus = 'ots_submitted' | 'btc_confirmed' | 'local_signed_commitment' | 'local_commitment';
 
 export interface OtsCalendarSubmission {
   calendar: string;
@@ -154,7 +154,10 @@ export async function anchorProofDigest(
   }
 
   submissions.sort((a, b) => a.calendar.localeCompare(b.calendar));
-  const status: ProofAnchorStatus = submissions.length > 0 ? 'ots_submitted' : 'local_signed_commitment';
+  const secret = options.secret?.trim() || '';
+  const status: ProofAnchorStatus = submissions.length > 0
+    ? 'ots_submitted'
+    : secret ? 'local_signed_commitment' : 'local_commitment';
   const commitmentHash = sha256Hex(
     canonicalCommitmentInput({
       schema: PROOF_ANCHOR_SCHEMA,
@@ -168,7 +171,6 @@ export async function anchorProofDigest(
     }),
   );
 
-  const secret = options.secret?.trim() || '';
   const signature = secret ? signCommitment(commitmentHash, secret) : null;
 
   const note =
@@ -213,7 +215,8 @@ export function verifyProofAnchorReceipt(
   if (
     receipt.status !== 'ots_submitted' &&
     receipt.status !== 'btc_confirmed' &&
-    receipt.status !== 'local_signed_commitment'
+    receipt.status !== 'local_signed_commitment' &&
+    receipt.status !== 'local_commitment'
   ) {
     return { ok: false, reason: 'invalid_status' };
   }

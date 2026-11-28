@@ -10,6 +10,13 @@ import {
 const SAMPLE_HASH = 'a'.repeat(64);
 const SECRET = 'test-anchor-secret-0123456789abcdef';
 
+test('an offline commitment without a signing key reports an unsigned receipt', async () => {
+  const receipt = await anchorProofDigest({ bundleHash: SAMPLE_HASH, subject: 'fortlist-award-proof/v1' });
+  assert.equal(receipt.status, 'local_commitment');
+  assert.equal(receipt.signature, null);
+  assert.deepEqual(verifyProofAnchorReceipt(receipt, { expectedBundleHash: SAMPLE_HASH }), { ok: true });
+});
+
 test('anchorProofDigest submits to configured OTS calendars and produces a verifiable receipt', async () => {
   const otsBytes = Buffer.from([0x00, 0x4f, 0x54, 0x53, 0x01, 0x02, 0x03]);
   const calls: Array<{ url: string; bytes: number }> = [];
