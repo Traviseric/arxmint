@@ -22,11 +22,7 @@ import { db } from "@/lib/db";
 import { checkPrincipalAndIpRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 import { observeApiRoute } from "@/lib/api-observability";
 
-/** In-process challenge registry (process lifetime) */
-export const _challenges = new Map<
-  string,
-  { challenge: PaymentChallenge; paidAt?: number; createdAt: number }
->();
+import { _challenges } from "@/lib/payment-challenges";
 
 /** Persist a new challenge to DB (best-effort — won't throw on DB errors) */
 async function dbWriteChallenge(

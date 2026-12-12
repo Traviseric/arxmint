@@ -12,7 +12,7 @@
 // ============================================================
 
 import { NextRequest, NextResponse } from "next/server";
-import { _challenges } from "@/app/api/payment/route";
+import { _challenges } from "@/lib/payment-challenges";
 import { getCallerFromRequest } from "@/lib/auth-middleware";
 import { db } from "@/lib/db";
 import { type PaymentChallenge } from "@/lib/payment-sdk";

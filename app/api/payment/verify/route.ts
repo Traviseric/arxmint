@@ -12,7 +12,7 @@ import {
   verifyCashuPayment,
   type PaymentChallenge,
 } from "@/lib/payment-sdk";
-import { _challenges } from "@/app/api/payment/route";
+import { _challenges } from "@/lib/payment-challenges";
 import { getCallerFromRequest } from "@/lib/auth-middleware";
 import { validateCashuToken } from "@/lib/validation";
 import { logger } from "@/lib/logger";
