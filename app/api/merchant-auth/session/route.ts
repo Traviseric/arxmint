@@ -20,6 +20,7 @@ export async function GET(request: NextRequest) {
       .from("merchant_pledges")
       .select("id, business_name, email")
       .eq("id", session.merchantId)
+      .eq("approved", true)
       .single();
 
     if (error || !merchant) {
@@ -33,10 +34,6 @@ export async function GET(request: NextRequest) {
       businessName: merchant.business_name,
     });
   } catch {
-    // Supabase unavailable — return minimal session info
-    return NextResponse.json({
-      authenticated: true,
-      merchantId: session.merchantId,
-    });
+    return NextResponse.json({ authenticated: false }, { status: 503 });
   }
 }

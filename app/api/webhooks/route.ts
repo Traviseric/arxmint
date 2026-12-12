@@ -8,10 +8,7 @@
 // ============================================================
 
 import { NextRequest, NextResponse } from "next/server";
-import {
-  parseMerchantKey,
-  type MerchantKeyScope,
-} from "@/lib/merchant-auth";
+import { resolveMerchantPrincipal } from "@/lib/merchant-dashboard-auth";
 import {
   registerWebhook,
   listWebhooks,
@@ -28,40 +25,11 @@ const MAX_WEBHOOKS_PER_MERCHANT = 10;
 
 // ---- Auth helper ----
 
-interface ResolvedKey {
-  merchantId: string;
-  scope: MerchantKeyScope;
-}
-
-async function resolveMerchantKey(req: NextRequest): Promise<ResolvedKey | null> {
-  const authHeader = req.headers.get("authorization") ?? "";
-  if (!authHeader.startsWith("Bearer ")) return null;
-  const key = authHeader.slice(7).trim();
-
-  const parsed = parseMerchantKey(key);
-  if (!parsed) return null;
-
-  // Look up merchant_id from Supabase by key
-  try {
-    const { supabase } = await import("@/lib/supabase");
-    const { data, error } = await supabase
-      .from("merchant_api_keys")
-      .select("merchant_id, scope, expires_at")
-      .eq("key", key)
-      .single();
-    if (error || !data) return null;
-    if (data.expires_at && new Date(data.expires_at).getTime() < Date.now()) return null;
-    return { merchantId: String(data.merchant_id), scope: parsed.scope };
-  } catch {
-    return null;
-  }
-}
-
 // ---- GET /api/webhooks ----
 
 export async function GET(req: NextRequest) {
-  const resolved = await resolveMerchantKey(req);
-  if (!resolved) {
+  const merchantId = await resolveMerchantPrincipal(req);
+  if (!merchantId) {
     return NextResponse.json(
       { error: "Unauthorized — valid arx_live_* or arx_test_* API key required" },
       { status: 401 }
@@ -69,7 +37,7 @@ export async function GET(req: NextRequest) {
   }
 
   try {
-    const endpoints = await listWebhooks(resolved.merchantId);
+    const endpoints = await listWebhooks(merchantId);
     // Strip secret from list response
     const safeList = endpoints.map(({ id, url, events, active, createdAt }) => ({
       id,
@@ -90,8 +58,8 @@ export async function GET(req: NextRequest) {
 // ---- POST /api/webhooks ----
 
 export async function POST(req: NextRequest) {
-  const resolved = await resolveMerchantKey(req);
-  if (!resolved) {
+  const merchantId = await resolveMerchantPrincipal(req);
+  if (!merchantId) {
     return NextResponse.json(
       { error: "Unauthorized — valid arx_live_* or arx_test_* API key required" },
       { status: 401 }
@@ -147,7 +115,7 @@ export async function POST(req: NextRequest) {
 
   // Rate limit: max 10 webhooks per merchant
   try {
-    const existing = await listWebhooks(resolved.merchantId);
+    const existing = await listWebhooks(merchantId);
     if (existing.filter((e) => e.active).length >= MAX_WEBHOOKS_PER_MERCHANT) {
       return NextResponse.json(
         { error: `Maximum ${MAX_WEBHOOKS_PER_MERCHANT} active webhook subscriptions per merchant` },
@@ -160,7 +128,7 @@ export async function POST(req: NextRequest) {
 
   // Register
   try {
-    const endpoint = await registerWebhook(resolved.merchantId, url, events);
+    const endpoint = await registerWebhook(merchantId, url, events);
     // Return secret on creation only — it cannot be retrieved later
     return NextResponse.json(
       {

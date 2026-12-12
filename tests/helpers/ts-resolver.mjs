@@ -18,6 +18,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, "../..");
 
 export async function resolve(specifier, context, nextResolve) {
+  // Next bundles this entry without a suffix. Native Node ESM needs the file.
+  if (specifier === "next/server") return nextResolve("next/server.js", context);
+
   // ── 1. @/ alias ─────────────────────────────────────────────────────────────
   if (specifier.startsWith("@/")) {
     const relative = specifier.slice(2);

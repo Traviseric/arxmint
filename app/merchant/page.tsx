@@ -61,6 +61,7 @@ interface WebhookEndpoint {
 }
 
 interface ApiKeyPreview {
+  id: string;
   keyPreview: string;
   scope: "live" | "pub" | "test";
   merchantId: string;
@@ -714,7 +715,7 @@ function ApiKeysTab({ merchantId }: { merchantId: string }) {
         body: JSON.stringify({ merchantId, scope: newScope }),
       });
       const data = await res.json();
-      if (!res.ok) { setError(data.error ?? "Failed"); return; }
+      if (!res.ok) { setError(data.error?.message ?? data.error ?? "Failed"); return; }
       setNewKeyVal(data.key ?? null);
       fetchKeys();
     } catch {
@@ -724,17 +725,17 @@ function ApiKeysTab({ merchantId }: { merchantId: string }) {
     }
   };
 
-  const confirmRevoke = async (keyPreview: string) => {
+  const confirmRevoke = async (id: string) => {
     try {
       const res = await fetch(
-        `/api/merchant-keys?key=${encodeURIComponent(keyPreview)}&merchantId=${encodeURIComponent(merchantId)}`,
+        `/api/merchant-keys?id=${encodeURIComponent(id)}&merchantId=${encodeURIComponent(merchantId)}`,
         { method: "DELETE" }
       );
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
-        setError(data.error ?? "Failed to revoke key");
+        setError(data.error?.message ?? data.error ?? "Failed to revoke key");
       } else {
-        setKeys((prev) => prev.filter((k) => k.keyPreview !== keyPreview));
+        setKeys((prev) => prev.filter((k) => k.id !== id));
       }
     } catch {
       setError("Network error");
@@ -808,11 +809,11 @@ function ApiKeysTab({ merchantId }: { merchantId: string }) {
                   {k.expiresAt && ` · Expires ${new Date(k.expiresAt).toLocaleDateString()}`}
                 </div>
               </div>
-              {revokingKey === k.keyPreview ? (
+              {revokingKey === k.id ? (
                 <div className="flex items-center gap-2 flex-shrink-0">
                   <span className="text-xs text-red-400">Confirm revoke?</span>
                   <button
-                    onClick={() => confirmRevoke(k.keyPreview)}
+                    onClick={() => confirmRevoke(k.id)}
                     className="text-xs text-red-500 hover:text-red-300 transition-colors"
                   >
                     Yes, revoke
@@ -826,7 +827,7 @@ function ApiKeysTab({ merchantId }: { merchantId: string }) {
                 </div>
               ) : (
                 <button
-                  onClick={() => setRevokingKey(k.keyPreview)}
+                  onClick={() => setRevokingKey(k.id)}
                   className="text-sovereign-muted hover:text-red-400 transition-colors flex-shrink-0"
                   title="Revoke key"
                 >
@@ -1381,25 +1382,24 @@ export default function MerchantDashboardPage() {
   const [merchantId, setMerchantId] = useState<string>("");
   const [authState, setAuthState] = useState<"loading" | "authenticated" | "unauthenticated">("loading");
 
-  // Auth check on mount
   useEffect(() => {
-    fetch("/api/v1/payments?limit=1")
-      .then((r) => {
-        if (r.status === 401 || r.status === 403) {
+    fetch("/api/merchant-auth/session", { cache: "no-store" })
+      .then((res) => res.json())
+      .then((data) => {
+        if (!data.authenticated || !data.merchantId) {
           setAuthState("unauthenticated");
-          router.replace("/login");
-        } else {
-          setAuthState("authenticated");
-          // Derive merchantId from URL param or use default
-          const params = new URLSearchParams(window.location.search);
-          const mid = params.get("merchantId") ?? params.get("id") ?? "default";
-          setMerchantId(mid);
+          router.replace("/merchant-login");
+          return;
         }
+        setMerchantId(data.merchantId);
+        if (new URLSearchParams(window.location.search).get("tab") === "apikeys") {
+          setActiveTab("apikeys");
+        }
+        setAuthState("authenticated");
       })
       .catch(() => {
-        // Network error — allow access, payments tab will show error
-        setAuthState("authenticated");
-        setMerchantId("default");
+        setAuthState("unauthenticated");
+        router.replace("/merchant-login");
       });
   }, [router]);
 

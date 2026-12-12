@@ -7,11 +7,11 @@
 //   arx_pub_*  — read-only (safe to embed in client-side JS)
 //   arx_test_* — testnet only, cannot move real funds
 //
-// Persistence: in-memory store with graceful Supabase fallback.
+// Persist only digests. Never authenticate with cached or uncommitted credentials.
 // ============================================================
 
-import { randomBytes, createHmac, timingSafeEqual } from "crypto";
-import { logger } from "@/lib/logger";
+import { randomBytes, createHash, createHmac, timingSafeEqual } from "crypto";
+import { logger } from "./logger.ts";
 
 export type MerchantKeyScope = "live" | "pub" | "test";
 
@@ -54,10 +54,9 @@ function toBase58(buf: Buffer): string {
   return result;
 }
 
-// ---- In-memory store (dev/testnet) ----
-// Keyed by the full key string for O(1) lookup.
-
-const _keyStore = new Map<string, MerchantApiKey>();
+export function merchantKeyDigest(key: string): string {
+  return createHash("sha256").update(key).digest("hex");
+}
 
 // ---- Key generation ----
 
@@ -80,7 +79,6 @@ export function generateMerchantKey(
     createdAt: now,
     ...(ttlSeconds !== undefined ? { expiresAt: now + ttlSeconds * 1000 } : {}),
   };
-  _keyStore.set(key, record);
   return record;
 }
 
@@ -115,61 +113,34 @@ export function extractMerchantKey(authHeader: string | null): string | null {
   return candidate.startsWith("arx_") ? candidate : null;
 }
 
-// ---- Key verification ----
-
-/**
- * Verify a merchant API key. Checks format, scope, expiry, and merchantId.
- * Looks up in-memory first, then Supabase if available.
- * Returns null if the key is invalid or expired.
- */
-export async function verifyMerchantKey(
-  key: string,
-  merchantId: string
-): Promise<MerchantApiKey | null> {
+/** Read the authoritative record on every request so revocation takes effect
+ * on every instance. The token prefix alone grants no access. */
+export async function lookupMerchantKey(key: string): Promise<MerchantApiKey | null> {
   const parsed = parseMerchantKey(key);
-  if (!parsed) return null;
-
-  // In-memory lookup (covers dev + freshly generated keys)
-  const inMemory = _keyStore.get(key);
-  if (inMemory) {
-    return _validateRecord(inMemory, merchantId);
-  }
-
-  // Supabase fallback (production keys stored in DB)
+  if (!parsed || !scopeAllowedInProduction(parsed.scope)) return null;
   try {
     const { supabase } = await import("@/lib/supabase");
-    const { data, error } = await supabase
-      .from("merchant_api_keys")
-      .select("*")
-      .eq("key", key)
-      .single();
-    if (error || !data) return null;
-    const record: MerchantApiKey = {
-      key: data.key,
-      scope: data.scope as MerchantKeyScope,
-      merchantId: data.merchant_id,
-      createdAt: data.created_at,
-      expiresAt: data.expires_at ?? undefined,
+    const { data, error } = await supabase.from("arxmint_merchant_keys")
+      .select("scope,merchant_id,created_at,expires_at")
+      .eq("key_hash", merchantKeyDigest(key)).maybeSingle();
+    if (error || !data || !data.merchant_id || data.scope !== parsed.scope) return null;
+    if (data.expires_at != null &&
+        (!Number.isSafeInteger(data.expires_at) || data.expires_at <= Date.now())) return null;
+    return {
+      key, scope: parsed.scope, merchantId: data.merchant_id,
+      createdAt: data.created_at, expiresAt: data.expires_at ?? undefined,
     };
-    // Cache in-memory to speed up subsequent requests
-    _keyStore.set(key, record);
-    return _validateRecord(record, merchantId);
   } catch {
-    logger.warn("merchant_auth_supabase_unavailable", {
-      action: "merchant_key_verify_fallback",
-      message: "Supabase unavailable — key not found in memory store",
-    });
+    logger.warn("merchant_key_lookup_unavailable");
     return null;
   }
 }
 
-function _validateRecord(
-  record: MerchantApiKey,
-  merchantId: string
-): MerchantApiKey | null {
-  if (record.merchantId !== merchantId) return null;
-  if (record.expiresAt !== undefined && record.expiresAt < Date.now()) return null;
-  return record;
+export async function verifyMerchantKey(
+  key: string, merchantId: string
+): Promise<MerchantApiKey | null> {
+  const record = await lookupMerchantKey(key);
+  return record?.merchantId === merchantId ? record : null;
 }
 
 // ---- Scope enforcement helpers ----
@@ -193,94 +164,38 @@ export function scopeAllowedInProduction(scope: MerchantKeyScope): boolean {
 
 // ---- Persistence helpers ----
 
-/**
- * Persist a merchant API key to Supabase.
- * Falls back silently if Supabase is unavailable (key stays in-memory only).
- */
-export async function persistMerchantKey(record: MerchantApiKey): Promise<void> {
-  try {
-    const { supabase } = await import("@/lib/supabase");
-    const { error } = await supabase.from("merchant_api_keys").insert({
-      key: record.key,
-      scope: record.scope,
-      merchant_id: record.merchantId,
-      created_at: record.createdAt,
-      expires_at: record.expiresAt ?? null,
-    });
-    if (error) {
-      logger.warn("merchant_key_persist_failed", {
-        action: "merchant_key_persist_failed",
-        message: error.message,
-      });
-    }
-  } catch {
-    logger.warn("merchant_key_persist_supabase_unavailable", {
-      action: "merchant_key_persist_fallback",
-      message: "Supabase unavailable — key persisted in-memory only",
-    });
-  }
+export async function persistMerchantKey(record: MerchantApiKey): Promise<string> {
+  const { supabase } = await import("@/lib/supabase");
+  const { data, error } = await supabase.from("arxmint_merchant_keys").insert({
+    key_hash: merchantKeyDigest(record.key),
+    key_preview: record.key.slice(0, 16) + "...",
+    scope: record.scope,
+    merchant_id: record.merchantId,
+    created_at: record.createdAt,
+    expires_at: record.expiresAt ?? null,
+  }).select("id").single();
+  if (error || !data?.id) throw new Error("Key storage unavailable");
+  return data.id;
 }
 
-/**
- * Revoke a merchant API key (removes from store and DB).
- * Returns true if the key was found and removed.
- */
-export async function revokeMerchantKey(
-  key: string,
-  merchantId: string
-): Promise<boolean> {
-  const record = _keyStore.get(key);
-  if (record && record.merchantId !== merchantId) return false;
-  _keyStore.delete(key);
-
-  try {
-    const { supabase } = await import("@/lib/supabase");
-    const { error } = await supabase
-      .from("merchant_api_keys")
-      .delete()
-      .eq("key", key)
-      .eq("merchant_id", merchantId);
-    if (error) {
-      logger.warn("merchant_key_revoke_failed", {
-        action: "merchant_key_revoke_failed",
-        message: error.message,
-      });
-    }
-  } catch {
-    // Supabase unavailable — in-memory removal is sufficient
-  }
-  return true;
+export async function revokeMerchantKey(id: string, merchantId: string): Promise<boolean> {
+  const { supabase } = await import("@/lib/supabase");
+  const { data, error } = await supabase.from("arxmint_merchant_keys").delete()
+    .eq("id", id).eq("merchant_id", merchantId).select("id").maybeSingle();
+  if (error) throw new Error("Key storage unavailable");
+  return data?.id === id;
 }
 
-/**
- * List all keys for a merchant (in-memory + Supabase).
- */
-export async function listMerchantKeys(merchantId: string): Promise<MerchantApiKey[]> {
-  const inMemory = Array.from(_keyStore.values()).filter(
-    (k) => k.merchantId === merchantId
-  );
-
-  try {
-    const { supabase } = await import("@/lib/supabase");
-    const { data, error } = await supabase
-      .from("merchant_api_keys")
-      .select("*")
-      .eq("merchant_id", merchantId);
-    if (error || !data) return inMemory;
-    const dbKeys: MerchantApiKey[] = data.map((row) => ({
-      key: row.key,
-      scope: row.scope as MerchantKeyScope,
-      merchantId: row.merchant_id,
-      createdAt: row.created_at,
-      expiresAt: row.expires_at ?? undefined,
-    }));
-    // Merge: DB is source of truth, in-memory may have newer keys not yet persisted
-    const dbKeySet = new Set(dbKeys.map((k) => k.key));
-    const onlyInMemory = inMemory.filter((k) => !dbKeySet.has(k.key));
-    return [...dbKeys, ...onlyInMemory];
-  } catch {
-    return inMemory;
-  }
+export async function listMerchantKeys(merchantId: string) {
+  const { supabase } = await import("@/lib/supabase");
+  const { data, error } = await supabase.from("arxmint_merchant_keys")
+    .select("id,key_preview,scope,merchant_id,created_at,expires_at")
+    .eq("merchant_id", merchantId);
+  if (error) throw new Error("Key storage unavailable");
+  return (data ?? []).map(row => ({
+    id: row.id, keyPreview: row.key_preview, scope: row.scope, merchantId: row.merchant_id,
+    createdAt: row.created_at, expiresAt: row.expires_at ?? undefined,
+  }));
 }
 
 // ---- HMAC signing helper for webhooks (used by task 158) ----

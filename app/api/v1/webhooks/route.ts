@@ -8,13 +8,7 @@
 // ============================================================
 
 import { NextRequest, NextResponse } from "next/server";
-import { getCallerFromRequest } from "@/lib/auth-middleware";
-import {
-  extractMerchantKey,
-  parseMerchantKey,
-  verifyMerchantKey,
-  scopeAllowsPayments,
-} from "@/lib/merchant-auth";
+import { resolveMerchantPrincipal } from "@/lib/merchant-dashboard-auth";
 import {
   registerWebhook,
   listWebhooks,
@@ -28,41 +22,18 @@ const VALID_EVENTS: WebhookEvent[] = [
   "payment.failed",
 ];
 
-/** Resolve the merchantId for this request.
- *  Accepts session auth (returns the session pubkey as merchantId)
- *  OR arx_live_* / arx_pub_* key in Authorization header.
- */
-async function resolveMerchant(
-  request: NextRequest
-): Promise<{ merchantId: string } | null> {
-  // 1. Session auth
-  const caller = getCallerFromRequest(request);
-  if (caller) return { merchantId: caller };
-
-  // 2. arx_* API key
-  const authHeader = request.headers.get("Authorization");
-  const key = extractMerchantKey(authHeader);
-  if (!key) return null;
-
-  const parsed = parseMerchantKey(key);
-  if (!parsed) return null;
-
-  // arx_pub_* keys can list but not register/delete webhooks (enforced per-method)
-  // Derive merchantId from the key itself for now (no DB lookup needed for listing)
-  // Full verification is done per-method when mutation is involved
-  return { merchantId: `key:${parsed.scope}:${parsed.token.slice(0, 8)}` };
-}
-
 /** GET /api/v1/webhooks?merchantId=... — list webhook endpoints */
 export async function GET(request: NextRequest) {
   try {
-    const resolved = await resolveMerchant(request);
-    if (!resolved) {
+    const merchantId = await resolveMerchantPrincipal(request);
+    if (!merchantId) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
     const { searchParams } = new URL(request.url);
-    const merchantId = searchParams.get("merchantId") ?? resolved.merchantId;
+    if (searchParams.has("merchantId") && searchParams.get("merchantId") !== merchantId) {
+      return NextResponse.json({ error: "Merchant mismatch" }, { status: 403 });
+    }
 
     const endpoints = await listWebhooks(merchantId);
     return NextResponse.json({
@@ -91,25 +62,8 @@ export async function GET(request: NextRequest) {
 
 /** POST /api/v1/webhooks — register a new webhook endpoint */
 export async function POST(request: NextRequest) {
-  // Session auth or arx_live_* key required for registration
-  const caller = getCallerFromRequest(request);
-  let merchantId: string | null = caller;
-
-  if (!merchantId) {
-    const authHeader = request.headers.get("Authorization");
-    const key = extractMerchantKey(authHeader);
-    if (key) {
-      const parsed = parseMerchantKey(key);
-      if (!parsed || !scopeAllowsPayments(parsed.scope)) {
-        return NextResponse.json(
-          { error: "arx_pub_* keys cannot register webhooks. Use arx_live_* or arx_test_*." },
-          { status: 403 }
-        );
-      }
-      // For key-based auth, merchantId must be in the request body
-      // (we verify the key against that merchantId)
-    }
-  }
+  const merchantId = await resolveMerchantPrincipal(request);
+  if (!merchantId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   let body: { merchantId?: string; url?: string; events?: string[] };
   try {
@@ -118,33 +72,16 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
   }
 
-  // If session auth, use session pubkey as merchantId (or allow override from body)
-  if (!merchantId) {
-    if (!body.merchantId) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
-    // Verify arx_* key against the provided merchantId
-    const authHeader = request.headers.get("Authorization");
-    const key = extractMerchantKey(authHeader);
-    if (!key) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
-    const record = await verifyMerchantKey(key, body.merchantId);
-    if (!record) {
-      return NextResponse.json({ error: "Invalid or expired API key" }, { status: 401 });
-    }
-    merchantId = body.merchantId;
-  } else if (body.merchantId) {
-    merchantId = body.merchantId;
+  if (body.merchantId !== undefined && body.merchantId !== merchantId) {
+    return NextResponse.json({ error: "Merchant mismatch" }, { status: 403 });
   }
-
   const { url, events } = body;
 
   if (!url || typeof url !== "string") {
     return NextResponse.json({ error: "url is required" }, { status: 400 });
   }
   try {
-    new URL(url);
+    if (new URL(url).protocol !== "https:") throw new Error("HTTPS required");
   } catch {
     return NextResponse.json({ error: "url must be a valid URL" }, { status: 400 });
   }
@@ -181,23 +118,8 @@ export async function POST(request: NextRequest) {
 
 /** DELETE /api/v1/webhooks?id=...&merchantId=... — remove a webhook endpoint */
 export async function DELETE(request: NextRequest) {
-  const caller = getCallerFromRequest(request);
-  if (!caller) {
-    // Check arx_live_* key
-    const authHeader = request.headers.get("Authorization");
-    const key = extractMerchantKey(authHeader);
-    if (!key) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
-    const parsed = parseMerchantKey(key);
-    if (!parsed || !scopeAllowsPayments(parsed.scope)) {
-      return NextResponse.json(
-        { error: "arx_pub_* keys cannot delete webhooks" },
-        { status: 403 }
-      );
-    }
-  }
-
+  const owner = await resolveMerchantPrincipal(request);
+  if (!owner) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   const { searchParams } = new URL(request.url);
   const id = searchParams.get("id");
   const merchantId = searchParams.get("merchantId");
@@ -209,6 +131,7 @@ export async function DELETE(request: NextRequest) {
     );
   }
 
+  if (merchantId !== owner) return NextResponse.json({ error: "Merchant mismatch" }, { status: 403 });
   const deleted = await deleteWebhook(id, merchantId);
   if (!deleted) {
     return NextResponse.json(

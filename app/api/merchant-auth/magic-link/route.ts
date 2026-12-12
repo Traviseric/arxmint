@@ -60,7 +60,7 @@ export async function POST(request: NextRequest) {
 
     if (error || !merchant) {
       // Don't reveal whether the email exists — return success anyway
-      logger.info("magic_link_unknown_email", { email });
+      logger.info("magic_link_unknown_email");
       return NextResponse.json({ sent: true });
     }
 
@@ -82,13 +82,11 @@ export async function POST(request: NextRequest) {
 
     if (!sent) {
       logger.warn("magic_link_email_failed", {
-        email,
         merchantId: merchant.id,
       });
     }
 
     logger.info("magic_link_requested", {
-      email,
       merchantId: merchant.id,
       sent,
     });

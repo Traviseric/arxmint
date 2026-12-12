@@ -5,7 +5,7 @@
 // ============================================================
 
 import { NextRequest, NextResponse } from "next/server";
-import { requireAuth, getAuthPubkey } from "@/lib/auth-middleware";
+import { resolveMerchantPrincipal } from "@/lib/merchant-dashboard-auth";
 import type { PaymentStatus } from "@/lib/types";
 
 const DEFAULT_LIMIT = 20;
@@ -14,17 +14,17 @@ const MAX_LIMIT = 100;
 const VALID_STATUSES: PaymentStatus[] = ["pending", "paid", "expired", "failed", "refunded"];
 
 export async function GET(request: NextRequest) {
-  // Require authentication
-  const authError = requireAuth(request);
-  if (authError) return authError;
-
-  const pubkey = getAuthPubkey(request);
+  const merchantId = await resolveMerchantPrincipal(request);
+  if (!merchantId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const { searchParams } = new URL(request.url);
   const statusParam = searchParams.get("status") as PaymentStatus | null;
   const limitParam = parseInt(searchParams.get("limit") ?? String(DEFAULT_LIMIT), 10);
   const cursor = searchParams.get("cursor");
-  const merchantId = searchParams.get("merchant_id");
+  const requested = searchParams.get("merchant_id");
+  if (requested && requested !== merchantId) {
+    return NextResponse.json({ error: "Merchant mismatch" }, { status: 403 });
+  }
 
   // Validate params
   if (statusParam && !VALID_STATUSES.includes(statusParam)) {
@@ -53,10 +53,7 @@ export async function GET(request: NextRequest) {
       query = query.eq("status", statusParam);
     }
 
-    // Filter by merchant (optional — scoped to authed user's merchants)
-    if (merchantId) {
-      query = query.eq("merchant_id", merchantId);
-    }
+    query = query.eq("merchant_id", merchantId);
 
     // Cursor-based pagination using created_at
     if (cursor) {
@@ -74,7 +71,6 @@ export async function GET(request: NextRequest) {
     const { data, error, count } = await query;
 
     if (error) {
-      console.error("[payments] DB error:", { pubkey, error: error.message });
       return NextResponse.json({ error: "Failed to fetch payments" }, { status: 500 });
     }
 

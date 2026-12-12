@@ -29,9 +29,7 @@ export async function GET(request: NextRequest) {
     const result = await verifyMagicLinkToken(token);
 
     if (!result) {
-      logger.info("magic_link_verify_failed", {
-        token: token.slice(0, 8),
-      });
+      logger.info("magic_link_verify_failed");
       return NextResponse.redirect(
         `${baseUrl}/merchant-login?error=invalid`
       );
@@ -42,7 +40,6 @@ export async function GET(request: NextRequest) {
 
     logger.info("merchant_login_success", {
       merchantId: result.merchantId,
-      email: result.email,
     });
 
     // Redirect to dashboard with session cookie

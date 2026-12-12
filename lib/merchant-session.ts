@@ -4,22 +4,9 @@
 // Provides magic link token generation/verification and
 // HMAC-signed merchant session tokens for cookie-based auth.
 //
-// Supabase table required:
-// CREATE TABLE merchant_auth_tokens (
-//   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-//   token TEXT NOT NULL UNIQUE,
-//   email TEXT NOT NULL,
-//   merchant_id TEXT NOT NULL,
-//   expires_at TIMESTAMPTZ NOT NULL,
-//   used BOOLEAN DEFAULT false,
-//   created_at TIMESTAMPTZ DEFAULT NOW()
-// );
-// CREATE INDEX idx_merchant_auth_tokens_token ON merchant_auth_tokens(token);
-// CREATE INDEX idx_merchant_auth_tokens_email ON merchant_auth_tokens(email);
-// ============================================================
-
-import { randomBytes, createHmac, timingSafeEqual } from "node:crypto";
-import { NextRequest } from "next/server";
+// Login links are single-use. Only their SHA-256 digests are stored.
+import { randomBytes, createHash, createHmac, timingSafeEqual } from "node:crypto";
+import type { NextRequest } from "next/server";
 import { logger } from "@/lib/logger";
 
 const MAGIC_LINK_TTL_MIN = 15;
@@ -63,71 +50,52 @@ export async function createMagicLinkToken(
   ).toISOString();
 
   const { supabase } = await import("@/lib/supabase");
-  const { error } = await supabase.from("merchant_auth_tokens").insert({
-    token,
+  const { error } = await supabase.from("arxmint_login_tokens").insert({
+    token_hash: createHash("sha256").update(token).digest("hex"),
     email: email.toLowerCase(),
     merchant_id: merchantId,
     expires_at: expiresAt,
-    used: false,
   });
 
   if (error) {
     logger.warn("magic_link_insert_failed", {
-      email,
-      error: error.message,
+      merchantId,
     });
     throw new Error("Failed to create magic link token");
   }
 
-  logger.info("magic_link_created", { email, merchantId });
+  logger.info("magic_link_created", { merchantId });
   return token;
 }
 
 /**
- * Verify a magic link token: check existence, expiry, and used status.
- * Marks the token as used on successful verification (single-use).
+ * Verify a magic link token: check existence, expiry and owner approval.
+ * Deletes the token and returns its owner atomically.
  * Returns merchant info on success, null on failure.
  */
 export async function verifyMagicLinkToken(
   token: string
 ): Promise<{ merchantId: string; email: string } | null> {
-  if (!token || typeof token !== "string" || token.length !== 64) {
+  if (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token)) {
     return null;
   }
 
   const { supabase } = await import("@/lib/supabase");
 
   const { data, error } = await supabase
-    .from("merchant_auth_tokens")
-    .select("merchant_id, email, expires_at, used")
-    .eq("token", token)
-    .single();
-
+    .from("arxmint_login_tokens")
+    .delete()
+    .eq("token_hash", createHash("sha256").update(token).digest("hex"))
+    .gt("expires_at", new Date().toISOString())
+    .select("merchant_id, email")
+    .maybeSingle();
   if (error || !data) return null;
-
-  // Check if already used
-  if (data.used) return null;
-
-  // Check expiry
-  const expiresAt = new Date(data.expires_at).getTime();
-  if (Date.now() > expiresAt) return null;
-
-  // Mark as used (atomic — prevents concurrent use)
-  const { error: updateError } = await supabase
-    .from("merchant_auth_tokens")
-    .update({ used: true })
-    .eq("token", token)
-    .eq("used", false);
-
-  if (updateError) {
-    logger.warn("magic_link_mark_used_failed", {
-      token: token.slice(0, 8),
-      error: updateError.message,
-    });
-  }
+  const { data: owner, error: lookupError } = await supabase.from("merchant_pledges")
+    .select("id").eq("id", data.merchant_id).eq("approved", true)
+    .eq("email", data.email).maybeSingle();
+  if (lookupError || !owner) return null;
 
   logger.info("magic_link_verified", {
-    email: data.email,
     merchantId: data.merchant_id,
   });
 
@@ -166,7 +134,8 @@ export function verifyMerchantSession(
   const expStr = token.substring(secondLastDot + 1, lastDot);
   const sig = token.substring(lastDot + 1);
 
-  const exp = parseInt(expStr, 10);
+  if (!merchantId || !/^\d+$/.test(expStr) || !/^[a-f0-9]{64}$/.test(sig)) return null;
+  const exp = Number(expStr);
   if (isNaN(exp) || exp < Math.floor(Date.now() / 1000)) return null;
 
   const expectedSig = createHmac("sha256", getMerchantSessionSecret())

@@ -1,65 +1,38 @@
-// ============================================================
-// ArxMint — Merchant Dashboard Authorization
-// Shared guard for merchant-owned dashboard routes.
-// ============================================================
-
-import { NextRequest } from "next/server";
+import type { NextRequest } from "next/server";
 import { apiError } from "@/lib/api-error";
 import { getMerchantFromRequest } from "@/lib/merchant-session";
-import { verifyMerchantKey, type MerchantKeyScope } from "@/lib/merchant-auth";
+import { extractMerchantKey, lookupMerchantKey } from "@/lib/merchant-auth";
 
-const DEV_DEMO_MERCHANTS = new Set([
-  "seed-black-bear",
-  "seed-glacier",
-  "seed-teneo",
-  "arxmint-store",
-]);
-
-type DashboardPermission = "read" | "write";
-
-function bearerToken(request: NextRequest): string | null {
-  const header = request.headers.get("authorization") ?? "";
-  const match = header.match(/^Bearer\s+(.+)$/i);
-  return match?.[1]?.trim() || null;
-}
-
-function scopeAllows(scope: MerchantKeyScope, permission: DashboardPermission): boolean {
-  if (permission === "read") return true;
-  return scope === "live" || scope === "test";
-}
-
-/**
- * Authorize access to a merchant dashboard route.
- *
- * Accepted credentials:
- * - Merchant session cookie created by /api/merchant-auth/verify
- * - Bearer merchant API key scoped to the requested merchant
- *
- * Non-production keeps seeded merchants open so the demo dashboard remains usable.
- */
+// Wallet settings, keys and the owner dashboard are private to the merchant
+// authenticated by their email link. A general login or API credential cannot
+// change ownership or payout instructions.
 export async function requireMerchantDashboardAccess(
-  request: NextRequest,
-  merchantId: string,
-  permission: DashboardPermission = "read"
+  request: NextRequest, merchantId: string, permission: "read" | "write" = "read"
 ): Promise<Response | null> {
   const session = getMerchantFromRequest(request);
-  if (session?.merchantId === merchantId) return null;
-
-  if (session && session.merchantId !== merchantId) {
-    return apiError(403, "FORBIDDEN_MERCHANT", "Merchant session does not match requested merchant.");
+  if (!session) return apiError(401, "MERCHANT_AUTH_REQUIRED", "Merchant login is required.");
+  if (session.merchantId !== merchantId) {
+    return apiError(403, "FORBIDDEN_MERCHANT", "Sign in to the requested merchant account.");
   }
-
-  const token = bearerToken(request);
-  if (token) {
-    const key = await verifyMerchantKey(token, merchantId);
-    if (key && scopeAllows(key.scope, permission)) return null;
-    return apiError(403, "FORBIDDEN_MERCHANT_KEY", "Merchant key is not allowed for this action.");
+  const origin = request.headers.get("origin");
+  if (permission === "write" && origin && origin !== new URL(request.url).origin) {
+    return apiError(403, "ORIGIN_MISMATCH", "Use the merchant dashboard to make changes.");
   }
-
-  if (process.env.NODE_ENV !== "production" && DEV_DEMO_MERCHANTS.has(merchantId)) {
-    return null;
-  }
-
-  return apiError(401, "MERCHANT_AUTH_REQUIRED", "Merchant login is required.");
+  return null;
 }
 
+/** Identity for private integration endpoints. Only a live, persisted key
+ * or a matching merchant session can authorize a production request. */
+export async function resolveMerchantPrincipal(request: NextRequest): Promise<string | null> {
+  const session = getMerchantFromRequest(request);
+  if (session) {
+    const origin = request.headers.get("origin");
+    if (request.method !== "GET" && origin && origin !== new URL(request.url).origin) return null;
+    return session.merchantId;
+  }
+  const key = extractMerchantKey(request.headers.get("authorization"));
+  if (!key) return null;
+  const record = await lookupMerchantKey(key);
+  if (!record || record.scope === "pub") return null;
+  return record.merchantId;
+}
