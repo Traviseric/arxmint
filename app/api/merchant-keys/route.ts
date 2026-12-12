@@ -27,7 +27,12 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  const body = await request.json().catch(() => null);
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return error("Request body must be valid JSON");
+  }
   if (!body || typeof body.merchantId !== "string" || !body.merchantId) {
     return error("merchantId is required");
   }

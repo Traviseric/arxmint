@@ -43,6 +43,8 @@ test("merchant key issuance refuses unsigned callers and failed writes, and neve
   const { POST, GET, DELETE } = await import("../app/api/merchant-keys/route.ts");
   const url = origin + "/keys?merchantId=fixture-owner";
   const body = JSON.stringify({ merchantId: "fixture-owner", scope: "live" });
+  const malformed = new NextRequest(url, { method: "POST", body: "{" });
+  assert.equal((await POST(malformed)).status, 400);
   const req = new NextRequest(url, { method: "POST", body });
   assert.equal((await POST(req)).status, 401);
   assert.equal((await GET(new NextRequest(url))).status, 401);

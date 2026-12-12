@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { logger } from "@/lib/logger";
 import { priceMerchOrder } from "@/lib/merch/lightning-order";
 import { POST as checkout } from "@/app/api/checkout/route";
 
@@ -55,8 +56,8 @@ export async function POST(request: NextRequest) {
       totalSats,
       demoMode: data.demoMode,
     });
-  } catch (err) {
-    console.error("[Merch Lightning] Error:", err);
+  } catch {
+    logger.warn("merch_lightning_checkout_failed");
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }
