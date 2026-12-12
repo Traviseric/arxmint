@@ -45,11 +45,12 @@ export async function GET(request: NextRequest) {
   }
 
   // Fetch wallet settings
-  const { data: wallet } = await supabase
+  const { data: wallet, error: walletError } = await supabase
     .from("merchant_wallets")
-    .select("payout_address, payout_type, telegram_handle, email_notifications, webhook_url, auto_forward_enabled, lnbits_invoice_key, created_at, updated_at")
+    .select("payout_address, payout_type, telegram_handle, email_notifications, webhook_url, auto_forward_enabled, created_at, updated_at")
     .eq("merchant_id", merchantId)
-    .single();
+    .maybeSingle();
+  if (walletError) return apiError(503, "WALLET_UNAVAILABLE", "Wallet lookup unavailable.");
 
   const merchantSettings = {
     businessName: merchant.business_name,
@@ -63,7 +64,6 @@ export async function GET(request: NextRequest) {
     telegramHandle: wallet?.telegram_handle ?? null,
     emailNotifications: wallet?.email_notifications ?? true,
     webhookUrl: wallet?.webhook_url ?? null,
-    invoiceKey: wallet?.lnbits_invoice_key ?? null,
   };
 
   return NextResponse.json({
@@ -88,19 +88,18 @@ export async function GET(request: NextRequest) {
           emailNotifications: merchantSettings.emailNotifications,
           webhookUrl: merchantSettings.webhookUrl,
           autoForwardEnabled: wallet.auto_forward_enabled,
-          invoiceKey: merchantSettings.invoiceKey,
           createdAt: wallet.created_at,
           updatedAt: wallet.updated_at,
         }
       : null,
-    paymentLink: `https://www.arxmint.com/pay/${merchantId}`,
-  });
+    paymentLink: merchant.checkout_enabled ? `https://www.arxmint.com/pay/${merchantId}` : null,
+  }, { headers: { "Cache-Control": "private, no-store" } });
 }
 
 interface SettingsUpdateBody {
   merchantId: string;
-  payoutAddress?: string;
-  payoutType?: "lightning_address" | "onchain";
+  payoutAddress?: string | null;
+  payoutType?: "lightning_address" | "onchain" | null;
   telegramHandle?: string | null;
   emailNotifications?: boolean;
   webhookUrl?: string | null;
@@ -135,7 +134,7 @@ export async function PUT(request: NextRequest) {
   // Verify merchant exists
   const { data: merchant, error: merchantError } = await supabase
     .from("merchant_pledges")
-    .select("id")
+    .select("id,checkout_enabled")
     .eq("id", merchantId)
     .single();
 
@@ -144,10 +143,14 @@ export async function PUT(request: NextRequest) {
   }
 
   // Update wallet settings (if wallet exists)
+  if (!merchant.checkout_enabled && (body.payoutAddress !== undefined || body.payoutType !== undefined)) {
+    return apiError(409, "CHECKOUT_PAUSED", "Payment setup is paused for this merchant.");
+  }
+
   const walletUpdates: Record<string, unknown> = {};
   if (body.payoutAddress !== undefined) walletUpdates.payout_address = body.payoutAddress;
   if (body.payoutType !== undefined) {
-    if (body.payoutType !== "lightning_address" && body.payoutType !== "onchain") {
+    if (body.payoutType !== "lightning_address" && body.payoutType !== "onchain" && !(body.payoutType === null && body.payoutAddress === null)) {
       return apiError(400, "INVALID_PAYOUT_TYPE", "payoutType must be 'lightning_address' or 'onchain'.");
     }
     walletUpdates.payout_type = body.payoutType;
@@ -162,7 +165,8 @@ export async function PUT(request: NextRequest) {
     const { error: walletError } = await supabase
       .from("merchant_wallets")
       .update(walletUpdates)
-      .eq("merchant_id", merchantId);
+      .eq("merchant_id", merchantId)
+      .select("id").single();
 
     if (walletError) {
       logger.warn("merchant_settings_wallet_update_failed", {

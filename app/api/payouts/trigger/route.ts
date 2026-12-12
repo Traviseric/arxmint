@@ -1,14 +1,9 @@
 // POST /api/payouts/trigger — manually trigger an immediate payout for a merchant
 import { NextRequest, NextResponse } from "next/server";
-import { getCallerFromRequest } from "@/lib/auth-middleware";
+import { requireMerchantDashboardAccess } from "@/lib/merchant-dashboard-auth";
 import { triggerPayout } from "@/lib/payouts";
 
 export async function POST(request: NextRequest) {
-  const caller = getCallerFromRequest(request);
-  if (!caller) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
   let body: { merchantId?: string; amountSats?: number | string } = {};
   try {
     body = await request.json();
@@ -21,10 +16,20 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "merchantId is required" }, { status: 400 });
   }
 
+  const denied = await requireMerchantDashboardAccess(request, merchantId, "write");
+  if (denied) return denied;
+  const { supabase } = await import("@/lib/supabase");
+  const { data, error } = await supabase.from("merchant_pledges")
+    .select("checkout_enabled").eq("id", merchantId).eq("approved", true).single();
+  if (error || !data?.checkout_enabled) {
+    return NextResponse.json({ error: "Payments are paused" }, { status: 409 });
+  }
+
   let amountSats: bigint | undefined;
   if (body.amountSats != null) {
     try {
       amountSats = BigInt(body.amountSats);
+      if (amountSats <= BigInt(0)) throw new Error("Positive amount required");
     } catch {
       return NextResponse.json({ error: "amountSats must be a valid integer" }, { status: 400 });
     }

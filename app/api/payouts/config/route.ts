@@ -1,7 +1,7 @@
 // GET  /api/payouts/config — read payout config for the authenticated merchant
 // POST /api/payouts/config — create or update payout config
 import { NextRequest, NextResponse } from "next/server";
-import { getCallerFromRequest } from "@/lib/auth-middleware";
+import { requireMerchantDashboardAccess } from "@/lib/merchant-dashboard-auth";
 import {
   getPayoutConfig,
   upsertPayoutConfig,
@@ -12,16 +12,14 @@ import {
 } from "@/lib/payouts";
 
 export async function GET(request: NextRequest) {
-  const caller = getCallerFromRequest(request);
-  if (!caller) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
   const { searchParams } = new URL(request.url);
   const merchantId = searchParams.get("merchantId");
   if (!merchantId) {
     return NextResponse.json({ error: "merchantId query param is required" }, { status: 400 });
   }
+
+  const denied = await requireMerchantDashboardAccess(request, merchantId);
+  if (denied) return denied;
 
   const config = await getPayoutConfig(merchantId);
   if (!config) {
@@ -46,11 +44,6 @@ type PayoutConfigBody = {
 };
 
 export async function POST(request: NextRequest) {
-  const caller = getCallerFromRequest(request);
-  if (!caller) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
   let body: PayoutConfigBody;
   try {
     body = await request.json();
@@ -61,6 +54,15 @@ export async function POST(request: NextRequest) {
   const merchantId = body.merchantId?.trim();
   if (!merchantId) {
     return NextResponse.json({ error: "merchantId is required" }, { status: 400 });
+  }
+
+  const denied = await requireMerchantDashboardAccess(request, merchantId, "write");
+  if (denied) return denied;
+  const { supabase } = await import("@/lib/supabase");
+  const { data, error } = await supabase.from("merchant_pledges")
+    .select("checkout_enabled").eq("id", merchantId).eq("approved", true).single();
+  if (error || !data?.checkout_enabled) {
+    return NextResponse.json({ error: "Payments are paused" }, { status: 409 });
   }
 
   const schedule = body.schedule ?? "daily";

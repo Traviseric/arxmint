@@ -13,20 +13,16 @@ import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 import {
   Zap,
-  Copy,
   Check,
   ChevronLeft,
   Settings,
   Building2,
   Wallet,
   Bell,
-  Key,
   FileDown,
   ExternalLink,
   RefreshCw,
   Save,
-  Eye,
-  EyeOff,
   AlertCircle,
   Globe,
   MapPin,
@@ -41,6 +37,7 @@ import { ScrollReveal } from "@/components/scroll-reveal";
 // ---- Types ----
 
 interface MerchantSettings {
+  merchant: { checkoutEnabled: boolean };
   // Business info (read-only for now)
   businessName: string;
   location: string | null;
@@ -55,57 +52,9 @@ interface MerchantSettings {
   telegramHandle: string | null;
   emailNotifications: boolean;
   webhookUrl: string | null;
-  // API Keys
-  invoiceKey: string | null;
 }
-
-// ---- Seed merchant data fallback ----
-
-const SEED_MERCHANTS: Record<
-  string,
-  { businessName: string; location: string | null; category: string | null; website: string | null }
-> = {
-  "seed-black-bear": {
-    businessName: "Black Bear Window Cleaning",
-    location: "Boulder, CO",
-    category: "services",
-    website: "https://blackbearwindowcleaning.com",
-  },
-  "seed-glacier": {
-    businessName: "The Ice Cream Parlor by Glacier",
-    location: "Boulder, CO",
-    category: "food-drink",
-    website: "https://www.glacierparlor.com",
-  },
-  "seed-teneo": {
-    businessName: "Teneo",
-    location: "Denver, CO",
-    category: "technology",
-    website: "https://teneo.io",
-  },
-};
 
 // ---- Helper components ----
-
-function CopyButton({ text, label }: { text: string; label?: string }) {
-  const [copied, setCopied] = useState(false);
-
-  const copy = useCallback(async () => {
-    await navigator.clipboard.writeText(text);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
-  }, [text]);
-
-  return (
-    <button
-      onClick={copy}
-      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-orange-50 hover:bg-orange-100 text-orange-700 text-sm font-medium transition-colors"
-    >
-      {copied ? <Check size={14} /> : <Copy size={14} />}
-      {copied ? "Copied!" : (label ?? "Copy")}
-    </button>
-  );
-}
 
 function SectionCard({
   icon,
@@ -155,25 +104,9 @@ function ReadOnlyField({
 
 function MerchantSettingsContent() {
   const searchParams = useSearchParams();
-  const merchantId = searchParams.get("merchant") || "seed-black-bear";
-
-  const seedData = SEED_MERCHANTS[merchantId];
-
-  // Form state — initialized from API or seed data
-  const [settings, setSettings] = useState<MerchantSettings>({
-    businessName: seedData?.businessName ?? merchantId,
-    location: seedData?.location ?? null,
-    category: seedData?.category ?? null,
-    website: seedData?.website ?? null,
-    payoutAddress: null,
-    payoutType: null,
-    defaultAmountSats: null,
-    customMemo: null,
-    telegramHandle: null,
-    emailNotifications: true,
-    webhookUrl: null,
-    invoiceKey: null,
-  });
+  const requested = searchParams.get("merchant");
+  const [merchantId, setMerchantId] = useState("");
+  const [settings, setSettings] = useState<MerchantSettings | null>(null);
 
   // Editable fields (payment + notification settings)
   const [payoutAddress, setPayoutAddress] = useState("");
@@ -187,7 +120,6 @@ function MerchantSettingsContent() {
   const [saving, setSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [showKey, setShowKey] = useState(false);
 
   // Export state
   const [exportFrom, setExportFrom] = useState("");
@@ -203,32 +135,38 @@ function MerchantSettingsContent() {
     };
   }, []);
 
-  // Load settings from API
   useEffect(() => {
+    const controller = new AbortController();
+    const options = { signal: controller.signal, cache: "no-store" as const };
     setLoading(true);
-    fetch(`/api/merchant-dashboard/settings?merchantId=${encodeURIComponent(merchantId)}`)
-      .then((r) => {
-        if (r.ok) return r.json();
-        return null;
-      })
-      .then((data: MerchantSettings | null) => {
-        if (data) {
-          setSettings(data);
-          setPayoutAddress(data.payoutAddress ?? "");
-          setDefaultAmount(
-            data.defaultAmountSats ? String(data.defaultAmountSats) : ""
-          );
-          setCustomMemo(data.customMemo ?? "");
-          setTelegramHandle(data.telegramHandle ?? "");
-          setEmailNotifications(data.emailNotifications);
-          setWebhookUrl(data.webhookUrl ?? "");
-        }
-      })
-      .catch(() => {
-        // Use defaults / seed data
-      })
-      .finally(() => setLoading(false));
-  }, [merchantId]);
+    setSettings(null);
+    setMerchantId("");
+    void (async () => {
+      try {
+        const login = await fetch("/api/merchant-auth/session", options);
+        if (!login.ok) return;
+        const owner = await login.json();
+        if (!owner.authenticated || !owner.merchantId || (requested && requested !== owner.merchantId)) return;
+        const response = await fetch("/api/merchant-dashboard/settings?merchantId=" + encodeURIComponent(owner.merchantId), options);
+        if (!response.ok) return;
+        const data: MerchantSettings = await response.json();
+        if (controller.signal.aborted) return;
+        setMerchantId(owner.merchantId);
+        setSettings(data);
+        setPayoutAddress(data.payoutAddress ?? "");
+        setDefaultAmount(data.defaultAmountSats ? String(data.defaultAmountSats) : "");
+        setCustomMemo(data.customMemo ?? "");
+        setTelegramHandle(data.telegramHandle ?? "");
+        setEmailNotifications(data.emailNotifications);
+        setWebhookUrl(data.webhookUrl ?? "");
+      } catch {
+        // No fallback account. Show the sign-in link.
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    })();
+    return () => controller.abort();
+  }, [requested]);
 
   const handleSave = useCallback(async () => {
     setSaving(true);
@@ -241,12 +179,10 @@ function MerchantSettingsContent() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           merchantId,
-          payoutAddress: payoutAddress.trim() || null,
-          payoutType: payoutAddress.includes("@")
-            ? "lightning_address"
-            : payoutAddress.trim()
-              ? "onchain"
-              : null,
+          ...(settings?.merchant.checkoutEnabled && payoutAddress.trim() !== (settings.payoutAddress ?? "") && {
+            payoutAddress: payoutAddress.trim() || null,
+            payoutType: payoutAddress.includes("@") ? "lightning_address" : payoutAddress.trim() ? "onchain" : null,
+          }),
           defaultAmountSats: defaultAmount
             ? parseInt(defaultAmount, 10)
             : null,
@@ -273,6 +209,7 @@ function MerchantSettingsContent() {
     }
   }, [
     merchantId,
+    settings,
     payoutAddress,
     defaultAmount,
     customMemo,
@@ -291,7 +228,11 @@ function MerchantSettingsContent() {
     );
   };
 
-  if (loading) {
+  if (!loading && !settings) {
+    return <main className="p-10 text-center">Merchant settings unavailable. <Link href="/merchant-login" className="underline">Sign in to your business</Link></main>;
+  }
+
+  if (loading || !settings) {
     return (
       <div
         data-theme="merchant"
@@ -416,6 +357,7 @@ function MerchantSettingsContent() {
                 <input
                   id="settings-payout"
                   type="text"
+                  disabled={!settings.merchant.checkoutEnabled}
                   value={payoutAddress}
                   onChange={(e) => setPayoutAddress(e.target.value)}
                   placeholder="you@walletofsatoshi.com or bc1q..."
@@ -563,77 +505,9 @@ function MerchantSettingsContent() {
             </div>
           </SectionCard>
 
-          {/* API Keys */}
-          <SectionCard
-            icon={<Key size={18} className="text-purple-600" />}
-            title="API Keys"
-            delay={0.25}
-          >
-            <div className="space-y-4">
-              <div>
-                <label className="block text-xs text-gray-500 mb-1">
-                  Invoice / Read Key
-                </label>
-                <div className="flex items-center gap-3">
-                  <div className="flex-1 bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 font-mono text-sm text-gray-700 overflow-hidden flex items-center gap-2">
-                    {showKey && settings.invoiceKey ? (
-                      settings.invoiceKey
-                    ) : (
-                      <span className="text-gray-400 tracking-wider">
-                        ••••••••••••••••••••••••••••••••
-                      </span>
-                    )}
-                  </div>
-                  <button
-                    onClick={() => setShowKey(!showKey)}
-                    className="p-2 rounded-lg hover:bg-gray-100 text-gray-500 transition-colors"
-                    title={showKey ? "Hide key" : "Reveal key"}
-                  >
-                    {showKey ? <EyeOff size={16} /> : <Eye size={16} />}
-                  </button>
-                  {settings.invoiceKey && (
-                    <CopyButton text={settings.invoiceKey} label="Copy" />
-                  )}
-                </div>
-                <p className="text-xs text-gray-500 mt-2">
-                  This key can create invoices and check payment status. It
-                  cannot withdraw funds.
-                </p>
-              </div>
-
-              <div className="rounded-lg bg-gray-50 border border-gray-100 p-4 space-y-2">
-                <div className="text-xs font-medium text-gray-700">
-                  Quick API Reference
-                </div>
-                <div className="font-mono text-xs space-y-1">
-                  <div className="text-gray-500">
-                    # Create invoice
-                  </div>
-                  <div className="text-gray-800">POST /api/checkout</div>
-                  <div className="text-gray-500 mt-2">
-                    # Check payment status
-                  </div>
-                  <div className="text-gray-800">
-                    GET /api/checkout/status/[id]
-                  </div>
-                </div>
-              </div>
-
-              {!settings.invoiceKey && (
-                <p className="text-xs text-gray-500">
-                  Per-merchant API keys will be available once your wallet is
-                  provisioned. Contact{" "}
-                  <a
-                    href="mailto:travis@arxmint.com"
-                    className="text-orange-600 hover:underline"
-                  >
-                    travis@arxmint.com
-                  </a>{" "}
-                  for your key.
-                </p>
-              )}
-            </div>
-          </SectionCard>
+          <Link href="/merchant?tab=apikeys" className="block text-sm text-orange-700 underline">
+            Manage merchant API keys
+          </Link>
 
           {/* Export */}
           <SectionCard

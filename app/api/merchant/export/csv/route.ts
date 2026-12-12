@@ -7,14 +7,8 @@
 
 import { NextRequest, NextResponse } from "next/server";
 
-interface LNbitsPayment {
-  payment_hash: string;
-  amount: number; // millisats (positive = inbound)
-  memo: string | null;
-  time: number; // unix timestamp
-  paid: boolean;
-  pending: boolean;
-}
+import { getMerchantFromRequest } from "@/lib/merchant-session";
+import { merchantReceipts, validReceiptDates } from "@/lib/merchant-receipts";
 
 async function fetchHistoricalBtcPrice(timestampSec: number): Promise<number> {
   try {
@@ -31,45 +25,28 @@ async function fetchHistoricalBtcPrice(timestampSec: number): Promise<number> {
 }
 
 export async function GET(request: NextRequest) {
-  const baseUrl = process.env.LNBITS_URL;
-  const invoiceKey = process.env.LNBITS_INVOICE_KEY;
-
-  if (!baseUrl || !invoiceKey) {
-    return NextResponse.json({ error: "LNbits not configured" }, { status: 503 });
-  }
+  const owner = getMerchantFromRequest(request);
+  if (!owner) return NextResponse.json({ error: "Sign in required" }, { status: 401 });
 
   const { searchParams } = new URL(request.url);
   const fromParam = searchParams.get("from"); // YYYY-MM-DD
   const toParam = searchParams.get("to");     // YYYY-MM-DD
 
+  if (!validReceiptDates(fromParam, toParam)) {
+    return NextResponse.json({ error: "Invalid dates" }, { status: 400 });
+  }
   // Default: last 30 days
   const toDate = toParam ? new Date(toParam + "T23:59:59Z") : new Date();
   const fromDate = fromParam
     ? new Date(fromParam + "T00:00:00Z")
     : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
 
-  const fromSec = Math.floor(fromDate.getTime() / 1000);
-  const toSec = Math.floor(toDate.getTime() / 1000);
-
-  let rawPayments: LNbitsPayment[] = [];
-
-  try {
-    const res = await fetch(`${baseUrl}/api/v1/payments?limit=500`, {
-      headers: { "X-Api-Key": invoiceKey },
-      next: { revalidate: 0 },
-    });
-    if (!res.ok) {
-      return NextResponse.json({ error: "LNbits request failed" }, { status: 502 });
-    }
-    rawPayments = (await res.json()) as LNbitsPayment[];
-  } catch {
-    return NextResponse.json({ error: "Failed to reach LNbits" }, { status: 502 });
-  }
-
-  // Paid inbound payments only, within date range
-  const payments = rawPayments.filter(
-    (p) => p.paid && p.amount > 0 && p.time >= fromSec && p.time <= toSec
-  );
+  const receipts = await merchantReceipts(owner.merchantId, {
+    from: fromDate.toISOString().slice(0, 10), to: toDate.toISOString().slice(0, 10),
+  });
+  const payments = receipts.rows.map(row => ({
+    time: Math.floor(Date.parse(row.paid_at) / 1000), amount: row.amount_sats * 1000, id: row.id,
+  }));
 
   // Sort ascending (oldest first — standard for accounting exports)
   payments.sort((a, b) => a.time - b.time);
@@ -92,6 +69,9 @@ export async function GET(request: NextRequest) {
     })
   );
 
+  if (Array.from(priceByDay.values()).some(usd => !usd)) {
+    return NextResponse.json({ error: "Historical USD price unavailable" }, { status: 503 });
+  }
   // Build QuickBooks-compatible rows: Date, Description, Amount (USD), Memo
   const header = ["Date", "Description", "Amount (USD)", "Memo"];
   const dataRows = payments.map((p) => {
@@ -104,7 +84,7 @@ export async function GET(request: NextRequest) {
         ? ((amountSats / 100_000_000) * btcUsd).toFixed(2)
         : "0.00";
 
-    const txRef = p.payment_hash ? `tx: ${p.payment_hash.slice(0, 16)}...` : "";
+    const txRef = "Checkout #" + p.id.slice(0, 8);
     const rateNote = btcUsd > 0 ? ` | BTC/USD: $${btcUsd.toLocaleString("en-US")}` : "";
 
     return [
@@ -125,6 +105,7 @@ export async function GET(request: NextRequest) {
 
   return new Response(csv, {
     headers: {
+      "Cache-Control": "private, no-store",
       "Content-Type": "text/csv; charset=utf-8",
       "Content-Disposition": `attachment; filename="arxmint-payments-${fromStr}-${toStr}.csv"`,
     },

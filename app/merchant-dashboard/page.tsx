@@ -45,7 +45,9 @@ interface Stats {
   todayCount: number;
   recentPayment?: { amount: number; memo: string | null; time: number } | null;
   recentPayments?: Array<{ amount: number; memo: string | null; time: number }>;
-  balance?: number;
+  balance?: number | null;
+  checkoutEnabled: boolean;
+  autoForwardEnabled: boolean;
   lnbitsAvailable: boolean;
 }
 
@@ -237,7 +239,7 @@ function SendInvoiceModal({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-4">
       <div className="bg-white rounded-2xl shadow-2xl w-full max-w-sm p-6">
         <div className="flex items-center justify-between mb-4">
-          <h3 className="font-semibold text-gray-900">Send Invoice by Email</h3>
+          <h3 className="font-semibold text-gray-900">Email payment receipt</h3>
           <button
             onClick={onClose}
             className="text-gray-400 hover:text-gray-600"
@@ -251,7 +253,7 @@ function SendInvoiceModal({
             <div className="w-12 h-12 rounded-full bg-green-100 flex items-center justify-center mx-auto">
               <Check size={24} className="text-green-600" />
             </div>
-            <p className="font-medium text-gray-900">Invoice sent!</p>
+            <p className="font-medium text-gray-900">Receipt sent!</p>
             <p className="text-sm text-gray-500">
               Payment request delivered to {email}
             </p>
@@ -294,7 +296,7 @@ function SendInvoiceModal({
                 </>
               ) : (
                 <>
-                  <Mail size={14} /> Send Invoice
+                  <Mail size={14} /> Send receipt
                 </>
               )}
             </button>
@@ -480,7 +482,7 @@ function BalanceCard({
   loading: boolean;
   btcPriceUsd: number;
 }) {
-  const balanceSats = stats?.balance ?? stats?.todayTotal ?? 0;
+  const balanceSats = stats?.balance;
 
   return (
     <ScrollReveal delay={0.3}>
@@ -497,6 +499,8 @@ function BalanceCard({
             <div className="h-8 bg-gray-200 rounded animate-pulse w-32" />
             <div className="h-4 bg-gray-100 rounded animate-pulse w-20" />
           </div>
+        ) : balanceSats == null ? (
+          <p className="text-sm text-gray-500">A separate wallet balance is unavailable.</p>
         ) : (
           <>
             <div className="text-3xl font-bold text-gray-900">
@@ -512,9 +516,9 @@ function BalanceCard({
           <div className="flex items-center gap-2 text-xs text-gray-500">
             <ArrowUpRight size={12} />
             <span>
-              {stats?.lnbitsAvailable
-                ? "Auto-forward to payout address is active"
-                : "Payout address not configured yet"}
+              {stats?.autoForwardEnabled
+                ? "Automatic payouts are enabled"
+                : "Automatic payouts are unavailable"}
             </span>
           </div>
         </div>
@@ -594,7 +598,7 @@ function TransactionList({
     <ScrollReveal delay={0.4}>
       <div className="bg-white rounded-xl border border-gray-100 p-6">
         <div className="flex items-center justify-between mb-5">
-          <h2 className="font-semibold text-gray-900">Transactions</h2>
+          <h2 className="font-semibold text-gray-900">Payment receipts</h2>
           <button
             onClick={handleExportCsv}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-gray-200 hover:bg-gray-50 text-gray-600 text-sm font-medium transition-colors"
@@ -653,10 +657,7 @@ function TransactionList({
           </div>
         ) : !data?.lnbitsAvailable ? (
           <div className="py-12 text-center text-gray-400 text-sm">
-            Payment backend not connected. Set{" "}
-            <code className="bg-gray-100 px-1 rounded">LNBITS_URL</code> and{" "}
-            <code className="bg-gray-100 px-1 rounded">LNBITS_INVOICE_KEY</code>{" "}
-            in your environment.
+            We could not load your receipts. Please try again.
           </div>
         ) : data.transactions.length === 0 ? (
           <div className="py-12 text-center text-gray-400 text-sm">
@@ -1097,13 +1098,13 @@ function MerchantDashboardContent() {
                     Welcome, {merchant.businessName}
                   </h1>
                   <p className="text-orange-100 text-sm mt-1">
-                    Your Lightning payment dashboard. Accept Bitcoin instantly.
+                    Your Lightning payments and receipts.
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
-                  <div className="w-2 h-2 rounded-full bg-green-300 animate-pulse" />
+                  <div className={`w-2 h-2 rounded-full ${stats?.checkoutEnabled ? "bg-green-300" : "bg-orange-200"}`} />
                   <span className="text-sm text-orange-100 font-medium">
-                    {stats?.lnbitsAvailable ? "Payments active" : "Setting up"}
+                    {stats?.checkoutEnabled && stats.lnbitsAvailable ? "Checkout enabled" : stats?.checkoutEnabled === false ? "Payments paused" : "Checking availability"}
                   </span>
                 </div>
               </div>
@@ -1114,10 +1115,10 @@ function MerchantDashboardContent() {
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             {/* Left column: Payment Link + Balance */}
             <div className="lg:col-span-1 space-y-6">
-              <PaymentLinkCard merchantId={merchantId} />
+              {stats?.checkoutEnabled && <PaymentLinkCard merchantId={merchantId} />}
 
               {/* Send Invoice CTA */}
-              <ScrollReveal delay={0.15}>
+              {stats?.checkoutEnabled && <ScrollReveal delay={0.15}>
                 <Link
                   href={`/merchant-dashboard/send-invoice?merchant=${merchantId}`}
                   className="block bg-white rounded-xl border border-gray-100 p-6 hover:border-orange-200 hover:shadow-md transition-all group"
@@ -1137,7 +1138,7 @@ function MerchantDashboardContent() {
                     <Mail size={18} className="text-gray-300 group-hover:text-orange-400 transition-colors" />
                   </div>
                 </Link>
-              </ScrollReveal>
+              </ScrollReveal>}
 
               <BalanceCard
                 stats={stats}

@@ -1,26 +1,10 @@
-// ============================================================
-// ArxMint — Merchant Dashboard Transactions API
-// GET /api/merchant-dashboard/transactions
-// Query params: merchantId (required), page, limit, from, to
-// Returns paginated LNbits payment history with USD conversion.
-// Looks up merchant's invoice key from Supabase merchant_wallets.
-// ============================================================
-
 import { NextRequest, NextResponse } from "next/server";
 import { apiError } from "@/lib/api-error";
 import { checkRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 import { logger } from "@/lib/logger";
 import { requireMerchantDashboardAccess } from "@/lib/merchant-dashboard-auth";
 
-interface LNbitsPayment {
-  payment_hash: string;
-  amount: number; // millisats
-  memo: string | null;
-  time: number; // unix timestamp
-  paid: boolean;
-  pending: boolean;
-  checking_id: string;
-}
+import { merchantReceipts, fetchBtcPrice, satsToUsd, validReceiptDates } from "@/lib/merchant-receipts";
 
 export interface TransactionRow {
   id: string;
@@ -30,24 +14,6 @@ export interface TransactionRow {
   status: "paid" | "pending" | "expired";
   time: number; // unix timestamp
   date: string; // ISO string
-}
-
-async function fetchBtcPrice(): Promise<number> {
-  try {
-    const res = await fetch("https://mempool.space/api/v1/prices", {
-      next: { revalidate: 300 }, // 5-minute cache
-    });
-    if (!res.ok) return 0;
-    const data = await res.json();
-    return typeof data.USD === "number" ? data.USD : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function satsToUsd(sats: number, btcPrice: number): number {
-  if (btcPrice <= 0) return 0;
-  return Math.round((sats / 100_000_000) * btcPrice * 100) / 100;
 }
 
 export async function GET(request: NextRequest) {
@@ -72,97 +38,22 @@ export async function GET(request: NextRequest) {
   const authError = await requireMerchantDashboardAccess(request, merchantId, "read");
   if (authError) return authError;
 
-  const LNBITS_URL = process.env.LNBITS_URL;
-  if (!LNBITS_URL) {
-    return NextResponse.json({
-      transactions: [],
-      total: 0,
-      page: 1,
-      pages: 0,
-      btcPriceUsd: 0,
-      lnbitsAvailable: false,
-    });
-  }
-
-  // Look up merchant's LNbits invoice key from Supabase
-  const { supabase } = await import("@/lib/supabase");
-  const { data: wallet } = await supabase
-    .from("merchant_wallets")
-    .select("lnbits_invoice_key")
-    .eq("merchant_id", merchantId)
-    .single();
-
-  // Fall back to global env key for seed merchants
-  const invoiceKey = wallet?.lnbits_invoice_key || process.env.LNBITS_INVOICE_KEY;
-  if (!invoiceKey) {
-    return NextResponse.json({
-      transactions: [],
-      total: 0,
-      page: 1,
-      pages: 0,
-      btcPriceUsd: 0,
-      lnbitsAvailable: false,
-    });
-  }
-
-  const fromSec = fromParam ? Math.floor(new Date(fromParam).getTime() / 1000) : null;
-  const toSec = toParam ? Math.floor(new Date(toParam + "T23:59:59").getTime() / 1000) : null;
-
+  if (!validReceiptDates(fromParam, toParam)) return apiError(400, "INVALID_DATES", "Check the requested dates.");
+  if (!Number.isSafeInteger(page * limit)) return apiError(400, "INVALID_PAGE", "Invalid page or limit.");
   try {
-    const [raw, btcPriceUsd] = await Promise.all([
-      fetch(`${LNBITS_URL}/api/v1/payments?limit=200`, {
-        headers: { "X-Api-Key": invoiceKey },
-        next: { revalidate: 0 },
-      }).then((r) => (r.ok ? (r.json() as Promise<LNbitsPayment[]>) : [])),
+    const [{ rows, total }, btcPriceUsd] = await Promise.all([
+      merchantReceipts(merchantId, { from: fromParam, to: toParam, offset: (page - 1) * limit, limit }),
       fetchBtcPrice(),
     ]);
-
-    // Only inbound payments (amount > 0)
-    let filtered = (raw as LNbitsPayment[]).filter((p) => p.amount > 0);
-
-    if (fromSec !== null) filtered = filtered.filter((p) => p.time >= fromSec);
-    if (toSec !== null) filtered = filtered.filter((p) => p.time <= toSec);
-
-    // Sort newest first
-    filtered.sort((a, b) => b.time - a.time);
-
-    const total = filtered.length;
-    const pages = Math.max(1, Math.ceil(total / limit));
-    const slice = filtered.slice((page - 1) * limit, page * limit);
-
-    const transactions: TransactionRow[] = slice.map((p) => {
-      const amountSats = Math.floor(p.amount / 1000);
-      return {
-        id: p.payment_hash,
-        amountSats,
-        amountUsd: satsToUsd(amountSats, btcPriceUsd),
-        memo: p.memo || null,
-        status: p.paid ? "paid" : p.pending ? "pending" : "expired",
-        time: p.time,
-        date: new Date(p.time * 1000).toISOString(),
-      };
-    });
-
+    const transactions: TransactionRow[] = rows.map(p => ({
+      id: p.id, amountSats: p.amount_sats, amountUsd: satsToUsd(p.amount_sats, btcPriceUsd),
+      memo: p.memo, status: "paid", time: Math.floor(Date.parse(p.paid_at) / 1000), date: p.paid_at,
+    }));
     return NextResponse.json({
-      transactions,
-      total,
-      page,
-      pages,
-      btcPriceUsd,
-      lnbitsAvailable: true,
-    });
-  } catch (error) {
-    logger.warn("merchant_transactions_fetch_error", {
-      error: error instanceof Error ? error.message : String(error),
-      merchantId,
-    });
-    return NextResponse.json({
-      transactions: [],
-      total: 0,
-      page: 1,
-      pages: 0,
-      btcPriceUsd: 0,
-      lnbitsAvailable: false,
-    });
+      transactions, total, page, pages: Math.max(1, Math.ceil(total / limit)), btcPriceUsd, lnbitsAvailable: true,
+    }, { headers: { "Cache-Control": "private, no-store" } });
+  } catch {
+    logger.warn("merchant_transactions_fetch_error", { merchantId });
+    return apiError(503, "PAYMENTS_UNAVAILABLE", "Transaction history unavailable.");
   }
 }

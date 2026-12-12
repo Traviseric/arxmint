@@ -105,18 +105,7 @@ export async function POST(request: NextRequest) {
         };
       }
     } catch {
-      // DB unavailable — check seed merchants
-    }
-
-    // Seed merchant fallbacks
-    const SEED_MERCHANTS: Record<string, { id: string; businessName: string; checkout_enabled: boolean }> = {
-      "seed-black-bear": { id: "seed-black-bear", businessName: "Black Bear Window Cleaning", checkout_enabled: true },
-      "seed-glacier": { id: "seed-glacier", businessName: "The Ice Cream Parlor by Glacier", checkout_enabled: true },
-      "seed-teneo": { id: "seed-teneo", businessName: "Teneo", checkout_enabled: true },
-      "arxmint-store": { id: "arxmint-store", businessName: "ArxMint Store", checkout_enabled: true },
-    };
-    if (!merchant && SEED_MERCHANTS[mid]) {
-      merchant = SEED_MERCHANTS[mid];
+      return apiError(503, "MERCHANT_UNAVAILABLE", "Merchant lookup unavailable.");
     }
 
     if (!merchant) {

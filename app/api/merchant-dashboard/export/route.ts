@@ -1,50 +1,10 @@
-// ============================================================
-// ArxMint — Merchant Dashboard CSV Export API
-// GET /api/merchant-dashboard/export?merchantId=xxx&from=2026-03-01&to=2026-03-27&format=csv
-// Returns a QuickBooks-compatible 4-column CSV download:
-//   Date, Description, Credit (USD), Debit (USD)
-// ============================================================
-
 import { NextRequest, NextResponse } from "next/server";
 import { apiError } from "@/lib/api-error";
 import { checkRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 import { logger } from "@/lib/logger";
 import { requireMerchantDashboardAccess } from "@/lib/merchant-dashboard-auth";
 
-interface LNbitsPayment {
-  payment_hash: string;
-  amount: number; // millisats (negative = outbound)
-  memo: string | null;
-  time: number; // unix timestamp
-  paid: boolean;
-  pending: boolean;
-  checking_id: string;
-}
-
-async function fetchBtcPrice(): Promise<number> {
-  try {
-    const res = await fetch("https://mempool.space/api/v1/prices", {
-      next: { revalidate: 300 },
-    });
-    if (!res.ok) return 0;
-    const data = await res.json();
-    return typeof data.USD === "number" ? data.USD : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function satsToUsd(sats: number, btcPrice: number): number {
-  if (btcPrice <= 0) return 0;
-  return Math.round((sats / 100_000_000) * btcPrice * 100) / 100;
-}
-
-function escapeCsv(value: string): string {
-  if (value.includes(",") || value.includes('"') || value.includes("\n")) {
-    return '"' + value.replace(/"/g, '""') + '"';
-  }
-  return value;
-}
+import { merchantReceipts, fetchBtcPrice, satsToUsd, validReceiptDates, csvMemo } from "@/lib/merchant-receipts";
 
 export async function GET(request: NextRequest) {
   // Rate limit by IP
@@ -66,74 +26,29 @@ export async function GET(request: NextRequest) {
   const authError = await requireMerchantDashboardAccess(request, merchantId, "read");
   if (authError) return authError;
 
-  const LNBITS_URL = process.env.LNBITS_URL;
-  if (!LNBITS_URL) {
-    return apiError(503, "LNBITS_NOT_CONFIGURED", "Payment system is not configured.");
-  }
-
-  // Look up merchant's LNbits invoice key from Supabase
-  const { supabase } = await import("@/lib/supabase");
-  const { data: wallet } = await supabase
-    .from("merchant_wallets")
-    .select("lnbits_invoice_key")
-    .eq("merchant_id", merchantId)
-    .single();
-
-  const invoiceKey = wallet?.lnbits_invoice_key || process.env.LNBITS_INVOICE_KEY;
-  if (!invoiceKey) {
-    return apiError(404, "WALLET_NOT_FOUND", "Merchant wallet not found.");
-  }
-
-  const fromSec = fromParam ? Math.floor(new Date(fromParam).getTime() / 1000) : null;
-  const toSec = toParam ? Math.floor(new Date(toParam + "T23:59:59").getTime() / 1000) : null;
-
+  if (!validReceiptDates(fromParam, toParam)) return apiError(400, "INVALID_DATES", "Check the requested dates.");
   try {
-    const [raw, btcPriceUsd] = await Promise.all([
-      fetch(`${LNBITS_URL}/api/v1/payments?limit=1000`, {
-        headers: { "X-Api-Key": invoiceKey },
-        next: { revalidate: 0 },
-      }).then((r) => (r.ok ? (r.json() as Promise<LNbitsPayment[]>) : [])),
-      fetchBtcPrice(),
+    const [receipts, btcPriceUsd] = await Promise.all([
+      merchantReceipts(merchantId, { from: fromParam, to: toParam }), fetchBtcPrice(),
     ]);
-
-    const payments = raw as LNbitsPayment[];
-
-    // Filter by date range and paid status
-    let filtered = payments.filter((p) => p.paid);
-    if (fromSec !== null) filtered = filtered.filter((p) => p.time >= fromSec);
-    if (toSec !== null) filtered = filtered.filter((p) => p.time <= toSec);
-
-    // Sort oldest first for accounting
-    filtered.sort((a, b) => a.time - b.time);
-
-    // Build CSV
+    if (!btcPriceUsd && receipts.total) return apiError(503, "PRICE_UNAVAILABLE", "USD price unavailable.");
     const rows: string[] = ["Date,Description,Credit (USD),Debit (USD)"];
-
-    for (const p of filtered) {
-      const date = new Date(p.time * 1000).toISOString().split("T")[0];
-      const sats = Math.floor(Math.abs(p.amount) / 1000);
-      const usd = satsToUsd(sats, btcPriceUsd).toFixed(2);
-      const description = escapeCsv(
-        p.memo || `Lightning payment (${sats} sats)`
-      );
-
-      if (p.amount > 0) {
-        // Inbound = credit
-        rows.push(`${date},${description},${usd},`);
-      } else {
-        // Outbound = debit
-        rows.push(`${date},${description},,${usd}`);
-      }
+    for (const p of receipts.rows.reverse()) {
+      const date = new Date(p.paid_at).toISOString().split("T")[0];
+      const usd = satsToUsd(p.amount_sats, btcPriceUsd).toFixed(2);
+      const description = csvMemo(p.memo || `Lightning payment (${p.amount_sats} sats)`);
+      rows.push(`${date},${description},${usd},`);
     }
 
     const csv = rows.join("\n");
     const fromLabel = fromParam || "all";
     const toLabel = toParam || "now";
-    const filename = `arxmint-transactions-${merchantId}-${fromLabel}-${toLabel}.csv`;
+    const filename = `arxmint-receipts-${merchantId}-${fromLabel}-${toLabel}.csv`;
 
     return new NextResponse(csv, {
       status: 200,
       headers: {
+        "Cache-Control": "private, no-store",
         "Content-Type": "text/csv; charset=utf-8",
         "Content-Disposition": `attachment; filename="${filename}"`,
       },

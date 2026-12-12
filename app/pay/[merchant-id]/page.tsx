@@ -81,9 +81,10 @@ async function getMerchant(merchantId: string): Promise<MerchantData | null> {
       .from("merchant_pledges")
       .select("id, business_name, logo_url, location, checkout_enabled, default_amount_sats, website, reason")
       .eq("id", merchantId)
-      .single();
+      .maybeSingle();
 
-    if (!error && data && data.checkout_enabled) {
+    if (error) return null;
+    if (data) {
       return {
         id: data.id,
         businessName: data.business_name,
@@ -96,11 +97,11 @@ async function getMerchant(merchantId: string): Promise<MerchantData | null> {
       };
     }
   } catch {
-    // DB unavailable
+    if (process.env.NODE_ENV === "production") return null;
   }
 
   // Fallback: seed merchants
-  if (SEED_MERCHANTS[merchantId]) return SEED_MERCHANTS[merchantId];
+  if (Object.hasOwn(SEED_MERCHANTS, merchantId)) return SEED_MERCHANTS[merchantId];
 
   return null;
 }
@@ -113,6 +114,7 @@ export async function generateMetadata({
   const { "merchant-id": merchantId } = await params;
   const merchant = await getMerchant(merchantId);
   if (!merchant) return { title: "Merchant Not Found — ArxMint" };
+  if (!merchant.checkout_enabled) return { title: `Payments paused for ${merchant.businessName} | ArxMint` };
 
   return {
     title: `Pay ${merchant.businessName} — ArxMint`,
@@ -149,6 +151,15 @@ export default async function PayMerchantPage({
   const merchant = await getMerchant(merchantId);
 
   if (!merchant) notFound();
+  if (!merchant.checkout_enabled) {
+    return (
+      <main className="mx-auto flex min-h-screen max-w-lg flex-col justify-center gap-4 px-6 text-center">
+        <p className="text-sm text-gray-400">{merchant.businessName}</p>
+        <h1 className="text-2xl font-semibold">Payments are temporarily paused</h1>
+        <p>Please contact the business directly before sending a payment.</p>
+      </main>
+    );
+  }
 
   // If a pre-minted session was passed, validate it belongs to this merchant.
   // We fetch via Supabase directly (faster + avoids self-call HTTP overhead).

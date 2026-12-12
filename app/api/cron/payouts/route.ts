@@ -12,11 +12,8 @@ import { logger } from "@/lib/logger";
 export async function POST(request: NextRequest) {
   // Verify cron secret
   const cronSecret = process.env.CRON_SECRET;
-  if (cronSecret) {
-    const authHeader = request.headers.get("Authorization");
-    if (authHeader !== `Bearer ${cronSecret}`) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
+  if (!cronSecret || request.headers.get("Authorization") !== `Bearer ${cronSecret}`) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
   logger.info("cron_payouts_start", { action: "cron_payouts_start" });

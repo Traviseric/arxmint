@@ -8,6 +8,8 @@
 
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 import QRCode from "qrcode";
+import type { NextRequest } from "next/server";
+import { getMerchantFromRequest } from "@/lib/merchant-session";
 
 type Params = {
   params: Promise<{ id: string }>;
@@ -51,8 +53,10 @@ async function fetchBtcPrice(): Promise<number> {
   }
 }
 
-export async function GET(_req: Request, { params }: Params) {
+export async function GET(request: NextRequest, { params }: Params) {
   const { id } = await params;
+  const owner = getMerchantFromRequest(request);
+  if (!owner) return new Response("Sign in required", { status: 401 });
 
   // 1. Load checkout session from Supabase
   let session: CheckoutSession | null = null;
@@ -61,6 +65,7 @@ export async function GET(_req: Request, { params }: Params) {
     const { data, error } = await supabase
       .from("checkout_sessions")
       .select("id, merchant_id, amount_sats, memo, status, created_at, paid_at")
+      .eq("merchant_id", owner.merchantId).eq("demo_mode", false)
       .eq("id", id)
       .single();
     if (!error && data) session = data as CheckoutSession;

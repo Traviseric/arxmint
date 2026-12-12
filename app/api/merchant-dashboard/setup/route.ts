@@ -71,6 +71,7 @@ export async function POST(request: NextRequest) {
   const { data: merchant, error: merchantError } = await supabase
     .from("merchant_pledges")
     .select("id, business_name")
+    .eq("approved", true)
     .eq("id", merchantId)
     .single();
 
@@ -79,12 +80,16 @@ export async function POST(request: NextRequest) {
   }
 
   // Check if wallet already exists (may have been auto-provisioned at signup)
-  const { data: existingWallet } = await supabase
+  const { data: existingWallet, error: lookupError } = await supabase
     .from("merchant_wallets")
-    .select("id, payout_address")
+    .select("id, payout_address, auto_forward_enabled")
     .eq("merchant_id", merchantId)
-    .single();
+    .maybeSingle();
+  if (lookupError) return apiError(503, "WALLET_UNAVAILABLE", "Wallet lookup unavailable.");
 
+  if (existingWallet?.auto_forward_enabled === false) {
+    return apiError(409, "PAYOUT_PAUSED", "Payouts are paused for this merchant.");
+  }
   if (existingWallet?.payout_address) {
     // Fully configured already — nothing to do
     return apiError(409, "WALLET_EXISTS", "Merchant wallet already set up.");
@@ -99,9 +104,11 @@ export async function POST(request: NextRequest) {
         payout_type: payoutType,
         telegram_handle: telegramHandle || null,
         email_notifications: true,
-        auto_forward_enabled: true,
       })
-      .eq("merchant_id", merchantId);
+      .eq("merchant_id", merchantId)
+      .eq("auto_forward_enabled", true)
+      .is("payout_address", null)
+      .select("id").single();
 
     if (updateError) {
       logger.warn("merchant_wallet_update_failed", {
@@ -112,10 +119,11 @@ export async function POST(request: NextRequest) {
     }
 
     // Enable checkout
-    await supabase
+    const { error: enableError } = await supabase
       .from("merchant_pledges")
       .update({ checkout_enabled: true, onboarding_status: "active" })
       .eq("id", merchantId);
+    if (enableError) return apiError(500, "DB_ERROR", "Could not enable checkout.");
 
     logger.info("merchant_wallet_payout_configured", { merchantId, payoutType });
     return NextResponse.json({
@@ -135,13 +143,12 @@ export async function POST(request: NextRequest) {
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ name: merchant.business_name }),
+      redirect: "error", signal: AbortSignal.timeout(8000),
     });
 
     if (!res.ok) {
-      const text = await res.text();
       logger.warn("lnbits_create_wallet_failed", {
         status: res.status,
-        body: text.slice(0, 200),
         merchantId,
       });
       return apiError(502, "LNBITS_ERROR", "Failed to create payment wallet.");
@@ -190,12 +197,11 @@ export async function POST(request: NextRequest) {
       error: updateError.message,
       merchantId,
     });
-    // Non-fatal: wallet was created, checkout flag can be set later
+    return apiError(500, "DB_ERROR", "Could not enable checkout.");
   }
 
   logger.info("merchant_wallet_created", {
     merchantId,
-    walletId: walletData.id,
     payoutType,
   });
 

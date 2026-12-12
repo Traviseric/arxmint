@@ -1,12 +1,14 @@
 // ============================================================
 // ArxMint — Send Invoice Email
 // POST /api/invoice/[id]/email
-// Sends a payment request email to a customer for a checkout session.
+// Resend a receipt for a settled checkout from the owner dashboard.
 // Body: { customerEmail: string }
 // ============================================================
 
 import { NextRequest, NextResponse } from "next/server";
-import { sendInvoiceEmail } from "@/lib/email";
+import { sendPaymentReceiptEmail } from "@/lib/email";
+import { getMerchantFromRequest } from "@/lib/merchant-session";
+import { requireMerchantDashboardAccess } from "@/lib/merchant-dashboard-auth";
 
 type Params = { params: Promise<{ id: string }> };
 
@@ -36,6 +38,10 @@ async function fetchBtcPrice(): Promise<number> {
 
 export async function POST(request: NextRequest, { params }: Params) {
   const { id } = await params;
+  const owner = getMerchantFromRequest(request);
+  if (!owner) return NextResponse.json({ error: "Sign in required" }, { status: 401 });
+  const denied = await requireMerchantDashboardAccess(request, owner.merchantId, "write");
+  if (denied) return denied;
 
   // Parse body
   let customerEmail: string;
@@ -56,6 +62,7 @@ export async function POST(request: NextRequest, { params }: Params) {
     amount_sats: number | null;
     memo: string | null;
     status: string;
+    paid_at: string;
   }
 
   // Load checkout session
@@ -65,7 +72,9 @@ export async function POST(request: NextRequest, { params }: Params) {
     const { supabase } = await import("@/lib/supabase");
     const { data, error } = await supabase
       .from("checkout_sessions")
-      .select("id, merchant_id, amount_sats, memo, status")
+      .select("id, merchant_id, amount_sats, memo, status, paid_at")
+      .eq("merchant_id", owner.merchantId).eq("demo_mode", false).eq("status", "paid")
+      .not("paid_at", "is", null)
       .eq("id", id)
       .single();
     if (!error && data) session = data as CheckoutSession;
@@ -95,11 +104,6 @@ export async function POST(request: NextRequest, { params }: Params) {
     // use seed fallback
   }
 
-  // Build payment URL
-  const origin =
-    process.env.NEXT_PUBLIC_BASE_URL?.replace(/\/$/, "") ?? "https://arxmint.com";
-  const paymentUrl = `${origin}/pay/${merchantId}`;
-
   // Fetch live BTC price
   const btcPrice = await fetchBtcPrice();
   const amountUsd =
@@ -108,14 +112,13 @@ export async function POST(request: NextRequest, { params }: Params) {
       : null;
 
   // Send email
-  const sent = await sendInvoiceEmail({
+  const sent = await sendPaymentReceiptEmail({
     to: customerEmail,
     merchantName,
     amountSats,
     amountUsd,
-    paymentUrl,
+    paidAt: session.paid_at,
     sessionId: id,
-    memo: session.memo,
   });
 
   if (!sent) {
