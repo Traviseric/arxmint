@@ -212,7 +212,7 @@ export async function deliverWebhook(
     }
     try {
       const res = await fetch(endpoint.url, {
-        method: "POST",
+        method: "POST", redirect: "error", signal: AbortSignal.timeout(8000),
         headers: {
           "Content-Type": "application/json",
           "ArxMint-Signature": signature,
@@ -279,7 +279,7 @@ export function triggerPaymentWebhooks(
   amountSats: number,
   event: WebhookEvent = "payment.completed",
   metadata?: Record<string, unknown>
-): void {
+): Promise<void> {
   const payload: WebhookPayload = {
     id: `wdlv_${randomBytes(10).toString("hex")}`,
     event,
@@ -287,11 +287,11 @@ export function triggerPaymentWebhooks(
     data: { paymentId, amount: amountSats, merchantId, metadata },
   };
 
-  // Resolve endpoints and deliver asynchronously
-  listWebhooks(merchantId)
+  // Keep the server invocation alive through delivery.
+  return listWebhooks(merchantId)
     .then((endpoints) => {
       const active = endpoints.filter((e) => e.active && e.events.includes(event));
-      return Promise.allSettled(active.map((ep) => deliverWebhook(ep, payload)));
+      return Promise.allSettled(active.map((ep) => deliverWebhook(ep, payload))).then(() => {});
     })
     .catch((err) => {
       logger.warn("webhook_trigger_error", {

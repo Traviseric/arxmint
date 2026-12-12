@@ -4,24 +4,28 @@
 // Used by the checkout flow for merchant payments.
 // ============================================================
 
+import { randomBytes } from "node:crypto";
 import { logger } from "./logger";
+import { matchesForwardAmount } from "./forward-amount";
 
 /**
  * Look up a merchant's LNbits invoice key from the merchant_wallets table.
  * Returns null if the merchant doesn't have a wallet configured yet.
  */
 export async function getMerchantInvoiceKey(
-  merchantId: string
+  merchantId: string, strict = false
 ): Promise<string | null> {
   try {
     const { supabase } = await import("@/lib/supabase");
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from("merchant_wallets")
       .select("lnbits_invoice_key")
       .eq("merchant_id", merchantId)
-      .single();
+      .maybeSingle();
+    if (error) throw new Error("Merchant wallet unavailable");
     return data?.lnbits_invoice_key ?? null;
   } catch {
+    if (strict) throw new Error("Merchant wallet unavailable");
     return null;
   }
 }
@@ -49,7 +53,7 @@ export async function createLNbitsInvoice(params: {
   const baseUrl = process.env.LNBITS_URL;
   const invoiceKey = params.walletInvoiceKey || process.env.LNBITS_INVOICE_KEY;
 
-  if (!baseUrl || !invoiceKey) {
+  if (!baseUrl || !invoiceKey || (process.env.NODE_ENV === "production" && !baseUrl.startsWith("https://"))) {
     logger.warn("lnbits_not_configured", {
       hasUrl: !!baseUrl,
       hasKey: !!invoiceKey,
@@ -59,7 +63,7 @@ export async function createLNbitsInvoice(params: {
 
   try {
     const res = await fetch(`${baseUrl}/api/v1/payments`, {
-      method: "POST",
+      method: "POST", redirect: "error",
       headers: {
         "X-Api-Key": invoiceKey,
         "Content-Type": "application/json",
@@ -72,10 +76,8 @@ export async function createLNbitsInvoice(params: {
     });
 
     if (!res.ok) {
-      const text = await res.text();
       logger.warn("lnbits_create_invoice_failed", {
         status: res.status,
-        body: text.slice(0, 200),
       });
       return null;
     }
@@ -112,7 +114,7 @@ export async function provisionMerchantWallet(params: {
   const baseUrl = process.env.LNBITS_URL;
   const adminKey = process.env.LNBITS_ADMIN_KEY;
 
-  if (!baseUrl || !adminKey) {
+  if (!baseUrl || !adminKey || (process.env.NODE_ENV === "production" && !baseUrl.startsWith("https://"))) {
     logger.warn("lnbits_provision_not_configured", {
       hasUrl: !!baseUrl,
       hasAdminKey: !!adminKey,
@@ -124,9 +126,9 @@ export async function provisionMerchantWallet(params: {
   try {
     // LNbits: POST /api/v1/account with super-user key creates a new user + wallet.
     // The username is the merchant ID (unique), password is auto-generated.
-    const merchantPassword = `arx-${params.merchantId}-${Date.now()}`;
+    const merchantPassword = randomBytes(32).toString("hex");
     const res = await fetch(`${baseUrl}/api/v1/account`, {
-      method: "POST",
+      method: "POST", redirect: "error",
       headers: {
         "X-Api-Key": adminKey,
         "Content-Type": "application/json",
@@ -138,10 +140,8 @@ export async function provisionMerchantWallet(params: {
     });
 
     if (!res.ok) {
-      const text = await res.text();
       logger.warn("lnbits_provision_wallet_failed", {
         status: res.status,
-        body: text.slice(0, 200),
         merchantId: params.merchantId,
       });
       return null;
@@ -174,17 +174,17 @@ export async function forwardPaymentToMerchant(params: {
   memo?: string;
 }): Promise<{ success: boolean; error?: string }> {
   const baseUrl = process.env.LNBITS_URL;
-  if (!baseUrl) return { success: false, error: "LNBITS_URL not configured" };
+  if (!baseUrl || !baseUrl.startsWith("https://")) return { success: false, error: "Secure LNbits connection required" };
 
   try {
     // Step 1: Resolve Lightning Address to LNURL pay endpoint
     const [user, domain] = params.lightningAddress.split("@");
-    if (!user || !domain) {
+    if (!/^[a-z0-9._+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(params.lightningAddress)) {
       return { success: false, error: "Invalid Lightning Address format" };
     }
 
     const lnurlRes = await fetch(`https://${domain}/.well-known/lnurlp/${user}`, {
-      headers: { Accept: "application/json" },
+      headers: { Accept: "application/json" }, redirect: "error",
       signal: AbortSignal.timeout(10_000),
     });
     if (!lnurlRes.ok) {
@@ -193,7 +193,7 @@ export async function forwardPaymentToMerchant(params: {
 
     const lnurlData = await lnurlRes.json();
     const callback = lnurlData.callback;
-    if (!callback) {
+    if (typeof callback !== "string" || !callback.startsWith("https://")) {
       return { success: false, error: "No callback in LNURL response" };
     }
 
@@ -201,7 +201,7 @@ export async function forwardPaymentToMerchant(params: {
     const amountMsat = params.amountSats * 1000;
     const sep = callback.includes("?") ? "&" : "?";
     const invoiceRes = await fetch(`${callback}${sep}amount=${amountMsat}`, {
-      headers: { Accept: "application/json" },
+      headers: { Accept: "application/json" }, redirect: "error",
       signal: AbortSignal.timeout(10_000),
     });
     if (!invoiceRes.ok) {
@@ -210,13 +210,13 @@ export async function forwardPaymentToMerchant(params: {
 
     const invoiceData = await invoiceRes.json();
     const bolt11 = invoiceData.pr;
-    if (!bolt11) {
-      return { success: false, error: "No invoice in LNURL callback response" };
+    if (!matchesForwardAmount(bolt11, params.amountSats)) {
+      return { success: false, error: "Payout invoice amount mismatch" };
     }
 
     // Step 3: Pay the invoice via LNbits using merchant's admin key
     const payRes = await fetch(`${baseUrl}/api/v1/payments`, {
-      method: "POST",
+      method: "POST", redirect: "error",
       headers: {
         "X-Api-Key": params.walletAdminKey,
         "Content-Type": "application/json",
@@ -229,17 +229,14 @@ export async function forwardPaymentToMerchant(params: {
     });
 
     if (!payRes.ok) {
-      const text = await payRes.text();
       logger.warn("lnbits_forward_payment_failed", {
         status: payRes.status,
-        body: text.slice(0, 200),
       });
       return { success: false, error: `LNbits pay failed: ${payRes.status}` };
     }
 
     logger.info("lnbits_payment_forwarded", {
       amountSats: params.amountSats,
-      lightningAddress: params.lightningAddress,
     });
     return { success: true };
   } catch (error) {
@@ -259,7 +256,7 @@ export async function forwardPaymentToMerchant(params: {
  * offer-decode and onion-message dance internally.
  *
  * Prerequisites (already configured on Vercel as of 2026-05-19):
- *   - PHOENIXD_URL: http://<host>:9740
+ *   - PHOENIXD_URL: authenticated TLS endpoint
  *   - PHOENIXD_API_PASSWORD: HTTP Basic password (username is empty)
  *
  * Returns `unsupported: true` only if env vars are missing — caller treats
@@ -272,8 +269,8 @@ export async function forwardPaymentToBolt12Offer(params: {
 }): Promise<{ success: boolean; unsupported?: boolean; error?: string }> {
   const phoenixdUrl = process.env.PHOENIXD_URL?.replace(/\/$/, "");
   const phoenixdPassword = process.env.PHOENIXD_API_PASSWORD;
-  if (!phoenixdUrl || !phoenixdPassword) {
-    return { success: false, unsupported: true, error: "PHOENIXD_URL or PHOENIXD_API_PASSWORD not configured" };
+  if (!phoenixdUrl?.startsWith("https://") || !phoenixdPassword) {
+    return { success: false, unsupported: true, error: "Secure Phoenixd access is unavailable" };
   }
 
   try {
@@ -286,7 +283,7 @@ export async function forwardPaymentToBolt12Offer(params: {
       ...(params.memo ? { message: params.memo.slice(0, 200) } : {}),
     });
     const res = await fetch(`${phoenixdUrl}/payoffer`, {
-      method: "POST",
+      method: "POST", redirect: "error",
       headers: {
         Authorization: `Basic ${auth}`,
         "Content-Type": "application/x-www-form-urlencoded",
@@ -295,12 +292,11 @@ export async function forwardPaymentToBolt12Offer(params: {
       signal: AbortSignal.timeout(60_000),
     });
     if (!res.ok) {
-      const text = await res.text();
       // Common failure modes worth surfacing distinctly so logs are actionable:
       //   402 Payment Required → insufficient outbound liquidity
       //   400 → bad offer / amount mismatch
       //   504 / network errors → onion message to recipient timed out
-      return { success: false, error: `Phoenixd /payoffer failed: ${res.status} ${text.slice(0, 200)}` };
+      return { success: false, error: `Phoenixd /payoffer failed: ${res.status}` };
     }
     const data = (await res.json()) as {
       paymentId?: string;
@@ -335,10 +331,11 @@ export async function checkPhoenixdPayment(paymentHash: string): Promise<boolean
   // Derive Phoenixd URL from LNbits URL (same host, port 9740)
   const phoenixdPassword = process.env.PHOENIXD_API_PASSWORD;
   const phoenixdUrl = process.env.PHOENIXD_URL;
-  if (!phoenixdPassword || !phoenixdUrl) return false;
+  if (!phoenixdPassword || !phoenixdUrl?.startsWith("https://")) return false;
 
   try {
     const res = await fetch(`${phoenixdUrl}/payments/incoming/${paymentHash}`, {
+      redirect: "error",
       headers: {
         Authorization: `Basic ${Buffer.from(`:${phoenixdPassword}`).toString("base64")}`,
       },
@@ -362,7 +359,7 @@ export async function checkLNbitsPayment(params: {
   const baseUrl = process.env.LNBITS_URL;
   const invoiceKey = params.walletInvoiceKey || process.env.LNBITS_INVOICE_KEY;
 
-  if (!baseUrl || !invoiceKey) {
+  if (!baseUrl || !invoiceKey || (process.env.NODE_ENV === "production" && !baseUrl.startsWith("https://"))) {
     return { paid: false, preimage: null };
   }
 
@@ -370,7 +367,7 @@ export async function checkLNbitsPayment(params: {
     const res = await fetch(
       `${baseUrl}/api/v1/payments/${params.paymentHash}`,
       {
-        headers: { "X-Api-Key": invoiceKey },
+        headers: { "X-Api-Key": invoiceKey }, redirect: "error",
       }
     );
 

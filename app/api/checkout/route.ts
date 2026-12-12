@@ -9,8 +9,11 @@ import { validateAmount } from "@/lib/validation";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { withIdempotency } from "@/lib/idempotency";
 import { apiError } from "@/lib/api-error";
-import { getAuthPubkey } from "@/lib/auth-middleware";
+import { getAuthPubkey, getCallerFromRequest } from "@/lib/auth-middleware";
 import { db } from "@/lib/db";
+import { priceMerchOrder } from "@/lib/merch/lightning-order";
+import { pooledCheckout } from "@/lib/checkout-confirmation";
+import { isAllowedFulfillmentTarget, getFulfillmentSecret } from "@/lib/fulfillment-target";
 import { emitInvoiceStateChanged } from "@/lib/invoice-events";
 import { buildInvoicePaymentLink } from "@/lib/invoices";
 
@@ -36,23 +39,8 @@ export async function POST(request: NextRequest) {
   return withIdempotency(request, async () => {
     try {
       const body = await request.json();
-      const { merchantId: rawMerchantId, memo, shipping, metadata, invoiceId, privacyLevel: rawPrivacyLevel, paymentRail: rawPaymentRail, customerEmail: rawCustomerEmail, fulfillmentUrl: rawFulfillmentUrl } = body;
-      // Optional: caller may pass a fulfillment_url (e.g. Teneo's
-      // /webhook/btcpay endpoint). On payment confirmation, ArxMint's
-      // checkout/webhook fires a signed ArxMint-Signature POST to this URL.
-      // We validate it's a real URL but otherwise trust the caller — receiver
-      // verifies the signature with the per-merchant secret.
-      let fulfillmentUrl: string | null = null;
-      if (typeof rawFulfillmentUrl === "string" && rawFulfillmentUrl.trim().length > 0) {
-        try {
-          const parsed = new URL(rawFulfillmentUrl.trim());
-          if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-            fulfillmentUrl = parsed.toString();
-          }
-        } catch {
-          // Invalid URL — silently ignored. Caller can detect via status response.
-        }
-      }
+      const { merchantId: rawMerchantId, memo, shipping, metadata: suppliedMetadata, invoiceId, privacyLevel: rawPrivacyLevel, paymentRail: rawPaymentRail, customerEmail: rawCustomerEmail, fulfillmentUrl: rawFulfillmentUrl } = body;
+      const fulfillmentUrl = typeof rawFulfillmentUrl === "string" ? rawFulfillmentUrl.trim() || null : null;
       const privacyLevel: "standard" | "maximum" =
         rawPrivacyLevel === "maximum" ? "maximum" : "standard";
       const paymentRail: "lightning" | "cashu" | "onchain" =
@@ -136,9 +124,35 @@ export async function POST(request: NextRequest) {
         return apiError(400, "MISSING_FIELD", "merchantId is required");
       }
 
+      if (fulfillmentUrl && !isAllowedFulfillmentTarget(merchantId, fulfillmentUrl)) {
+        return apiError(400, "INVALID_FULFILLMENT_TARGET", "No matching fulfillment destination.");
+      }
+
       const amountSats = invoiceRecord
         ? invoiceRecord.totalMinor
         : validateAmount(body.amountSats);
+      if (!DEMO_MODE && (
+        (fulfillmentUrl && !getFulfillmentSecret(merchantId)) ||
+        (merchantId === "arxmint-store" && !process.env.ARXMINT_WEBHOOK_SECRET)
+      )) return apiError(503, "FULFILLMENT_UNAVAILABLE", "Store fulfillment unavailable.");
+
+      let metadata = suppliedMetadata && typeof suppliedMetadata === "object" && !Array.isArray(suppliedMetadata)
+        ? { ...suppliedMetadata } : null;
+      if (metadata) {
+        delete metadata.arxmintReview;
+        delete metadata.printful_items;
+        delete metadata.needs_dropship;
+        if (metadata.skipAutoForward && getCallerFromRequest(request) !== "marketplace-system") {
+          return apiError(403, "PRIVATE_OPTION", "This payment option requires a marketplace login.");
+        }
+      }
+      if (merchantId === "arxmint-merch") {
+        const order = priceMerchOrder(body.items);
+        if (!order || order.totalSats !== amountSats || !shipping?.email || !shipping?.fullName || !shipping?.street) {
+          return apiError(400, "INVALID_ORDER", "A valid merch order and shipping details are required.");
+        }
+        metadata = { source: "arxmint-merch-lightning", needs_dropship: "true", printful_items: JSON.stringify(order.printfulItems) };
+      }
       const sanitizedMemo = memo
         ? String(memo).trim().slice(0, 200)
         : invoiceRecord
@@ -152,22 +166,23 @@ export async function POST(request: NextRequest) {
         const { supabase } = await import("@/lib/supabase");
         const { data, error } = await supabase
           .from("merchant_pledges")
-          .select("id, business_name, checkout_enabled")
+          .select("id, business_name, approved, checkout_enabled")
           .eq("id", merchantId)
-          .single();
+          .maybeSingle();
 
+        if (error && !DEMO_MODE) return apiError(503, "MERCHANT_UNAVAILABLE", "Merchant lookup unavailable");
         if (!error && data) {
           merchant = {
             id: data.id,
             businessName: data.business_name,
-            checkout_enabled: data.checkout_enabled,
+            checkout_enabled: data.checkout_enabled && data.approved,
           };
         }
       } catch {
-        // DB unavailable — check seed merchants
+        if (!DEMO_MODE) return apiError(503, "MERCHANT_UNAVAILABLE", "Merchant lookup unavailable");
       }
 
-      // Fallback: allow seed merchants in demo mode
+      // These storefronts predate merchant pledges. Never override a disabled record.
       if (!merchant && merchantId === "seed-glacier") {
         merchant = { id: "seed-glacier", businessName: "The Ice Cream Parlor by Glacier", checkout_enabled: true };
       }
@@ -177,7 +192,7 @@ export async function POST(request: NextRequest) {
       if (!merchant && merchantId === "arxmint-store") {
         merchant = { id: "arxmint-store", businessName: "ArxMint Store", checkout_enabled: true };
       }
-      if (!merchant && merchantId === "seed-black-bear") {
+      if (DEMO_MODE && !merchant && merchantId === "seed-black-bear") {
         merchant = { id: "seed-black-bear", businessName: "Black Bear Window Cleaning", checkout_enabled: true };
       }
       if (!merchant && merchantId === "arxmint-merch") {
@@ -191,26 +206,9 @@ export async function POST(request: NextRequest) {
         return apiError(403, "CHECKOUT_DISABLED", "Checkout not enabled for this merchant");
       }
 
-      // Multi-rail: look up Cashu mint URL and on-chain address from merchant_wallets
-      let cashuMintUrl: string | null = null;
-      let bitcoinAddress: string | null = null;
-      try {
-        const { supabase } = await import("@/lib/supabase");
-        const { data } = await supabase
-          .from("merchant_wallets")
-          .select("cashu_mint_url, bitcoin_address")
-          .eq("merchant_id", merchantId)
-          .single();
-        cashuMintUrl = data?.cashu_mint_url ?? null;
-        bitcoinAddress = data?.bitcoin_address ?? null;
-      } catch {
-        // DB unavailable — multi-rail config stays null
-      }
-
-      // Compute which rails are available for this merchant
+      // Only Lightning has a server-side settlement verifier in production.
       const availableRails: ("lightning" | "cashu" | "onchain")[] = ["lightning"];
-      if (cashuMintUrl || DEMO_MODE) availableRails.push("cashu");
-      if (bitcoinAddress || DEMO_MODE) availableRails.push("onchain");
+      if (DEMO_MODE) availableRails.push("cashu", "onchain");
 
       // Validate requested rail is available
       if (paymentRail !== "lightning" && !availableRails.includes(paymentRail)) {
@@ -238,53 +236,23 @@ export async function POST(request: NextRequest) {
           );
         }
 
-        // Real mode: create invoice via LNbits (Phoenixd backend) or fall back to LND
+        // Wallet isolation: only the explicitly pooled storefronts use the
+        // default key. A wallet lookup failure must never select another wallet.
         const { createLNbitsInvoice, getMerchantInvoiceKey } = await import("@/lib/lnbits");
-
-        if (paymentRail === "cashu") {
-          // Cashu ecash rail: build a payment URI pointing to the merchant's mint
-          // Full NUT-24 ecash redemption webhook is a follow-up (SPINE-ARX-01 Phase 3).
-          // For now we construct a cashu+mint URI so the customer's Cashu wallet can
-          // direct the payment to the correct mint endpoint.
-          invoice = buildCashuPaymentUri(cashuMintUrl!, amountSats);
-        } else if (paymentRail === "onchain") {
-          // On-chain rail: BIP21 URI. No r_hash — on-chain confirmation via webhook
-          // (SPINE-ARX-01 Phase 3) will add block-explorer monitoring.
-          invoice = buildBip21Uri(bitcoinAddress!, amountSats);
-        } else {
-          // Lightning rail (default)
-          // Wallet isolation: each merchant has their own LNbits invoice key stored in
-          // merchant_wallets.lnbits_invoice_key. getMerchantInvoiceKey() looks up the key
-          // strictly by merchantId — there is no shared state between merchants.
-          // Fallback to LNBITS_INVOICE_KEY is only used for merchants not yet configured
-          // (e.g. new sign-ups before their wallet is provisioned). This is intentional
-          // and does not cause cross-merchant billing: invoices are created independently,
-          // and payment confirmation is keyed to the checkout session's r_hash, not the key.
-          const merchantKey = await getMerchantInvoiceKey(merchantId);
-          const lnbitsResult = await createLNbitsInvoice({
-            amount: amountSats,
-            memo: sanitizedMemo || `Payment to ${merchant.businessName}`,
-            walletInvoiceKey: merchantKey ?? undefined,
-          });
-
-          if (lnbitsResult) {
-            invoice = lnbitsResult.paymentRequest;
-            rHash = lnbitsResult.paymentHash;
-          } else {
-            // Fallback to LND via payment-sdk (for L402/agent commerce)
-            try {
-              const { createL402Challenge } = await import("@/lib/payment-sdk");
-              const challenge = await createL402Challenge({
-                amount: amountSats,
-                resourcePath: `/pay/${merchantId}`,
-              });
-              invoice = challenge.invoice || "";
-              rHash = null;
-            } catch {
-              return apiError(503, "PAYMENT_BACKEND_UNAVAILABLE", "Payment backend temporarily unavailable. Please try again shortly.");
-            }
-          }
+        const merchantKey = await getMerchantInvoiceKey(merchantId, true);
+        if (!merchantKey && !pooledCheckout(merchantId)) {
+          return apiError(503, "WALLET_UNAVAILABLE", "Merchant wallet unavailable.");
         }
+        const lnbitsResult = await createLNbitsInvoice({
+          amount: amountSats,
+          memo: sanitizedMemo || `Payment to ${merchant.businessName}`,
+          walletInvoiceKey: merchantKey ?? undefined,
+        });
+        if (!lnbitsResult?.paymentRequest || !/^[a-f0-9]{64}$/.test(lnbitsResult.paymentHash)) {
+          return apiError(503, "PAYMENT_BACKEND_UNAVAILABLE", "Payment backend temporarily unavailable.");
+        }
+        invoice = lnbitsResult.paymentRequest;
+        rHash = lnbitsResult.paymentHash;
       } else {
         // Demo mode: generate a realistic-looking placeholder URI for the selected rail
         if (paymentRail === "cashu") {
@@ -316,7 +284,7 @@ export async function POST(request: NextRequest) {
       // Store session in Supabase
       try {
         const { supabase } = await import("@/lib/supabase");
-        await supabase.from("checkout_sessions").insert({
+        const { error } = await supabase.from("checkout_sessions").insert({
           id: sessionId,
           merchant_id: merchantId,
           amount_sats: amountSats,
@@ -335,8 +303,9 @@ export async function POST(request: NextRequest) {
           ...(metadata && { metadata }),
           ...(fulfillmentUrl && { fulfillment_url: fulfillmentUrl }),
         });
+        if (error) throw error;
       } catch {
-        // If DB insert fails, session still works in-memory for demo
+        return apiError(503, "CHECKOUT_UNAVAILABLE", "Checkout could not be saved.");
       }
 
       if (invoiceRecord) {
@@ -385,10 +354,11 @@ export async function POST(request: NextRequest) {
           // Mark session as identity-linked (best-effort — ignore if DB update fails)
           try {
             const { supabase } = await import("@/lib/supabase");
-            await supabase
+            const { error } = await supabase
               .from("checkout_sessions")
               .update({ identity_linked: true })
               .eq("id", sessionId);
+            if (error) throw error;
           } catch { /* ignore */ }
         } catch {
           // Silent — identity linking must never affect checkout outcome
