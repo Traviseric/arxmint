@@ -55,6 +55,9 @@ describe("L402 Payment Flow — challenge phase", () => {
     const wwwAuth = res.headers.get("WWW-Authenticate");
     assert.ok(wwwAuth, "WWW-Authenticate header must be present");
     assert.match(wwwAuth, /^L402\s/i, "WWW-Authenticate must start with L402");
+    if (process.env.CI) {
+      assert.match(wwwAuth, /invoice="lnbcrt/i, "Expected a real regtest invoice");
+    }
   });
 
   test("WWW-Authenticate header contains macaroon and invoice fields", async (t) => {

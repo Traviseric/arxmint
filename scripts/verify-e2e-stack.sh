@@ -7,7 +7,11 @@ TEST_CASHU_MINT_URL="${TEST_CASHU_MINT_URL:-http://localhost:3338}"
 
 check_http_code() {
   local url="$1"
-  curl -sS -o /dev/null -w "%{http_code}" "$url" || echo "000"
+  local ca=()
+  if [[ "$url" == https://* && -n "${NODE_EXTRA_CA_CERTS:-}" ]]; then
+    ca=(--cacert "$NODE_EXTRA_CA_CERTS")
+  fi
+  curl -sS "${ca[@]}" -o /dev/null -w "%{http_code}" "$url"
 }
 
 echo "[e2e-preflight] server: $TEST_SERVER_URL"
@@ -20,11 +24,8 @@ if [[ "$health_code" != "200" && "$health_code" != "503" ]]; then
   exit 1
 fi
 
-l402_code="$(check_http_code "$TEST_SERVER_URL/api/l402")"
-if [[ "$l402_code" != "402" && "$l402_code" != "401" && "$l402_code" != "403" ]]; then
-  echo "[e2e-preflight] expected /api/l402 to return 402/401/403, got: $l402_code" >&2
-  exit 1
-fi
+# The required tests exercise all ten L402 GETs allowed in a minute.
+# Do not issue an extra invoice here and consume their first request.
 
 lnd_code="$(check_http_code "$TEST_LND_REST_URL/v1/getinfo")"
 if [[ "$lnd_code" == "000" || "$lnd_code" -ge 500 ]]; then

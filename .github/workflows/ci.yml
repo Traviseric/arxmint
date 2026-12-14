@@ -127,7 +127,7 @@ jobs:
     runs-on: ubuntu-24.04
     needs: [security]
     services:
-      postgres:
+      postgres: &ci-postgres
         image: postgres:16
         env:
           POSTGRES_PASSWORD: postgres
@@ -185,6 +185,20 @@ jobs:
     name: E2E Tests
     runs-on: ubuntu-24.04
     needs: [build-and-test]
+    services:
+      postgres: *ci-postgres
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/arxmint_ci?schema=public
+      NEXT_PUBLIC_BASE_URL: http://localhost:3000
+      NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:54321
+      SUPABASE_SERVICE_ROLE_KEY: ci-local-only
+      GRAFANA_PASSWORD: ci-regtest-only
+      POSTGRES_PASSWORD: ci-regtest-only
+      CASHU_PRIVATE_KEY: "0000000000000000000000000000000000000000000000000000000000000001"
+      STACK_TIMEOUT: "180"
+      TEST_LND_REST_URL: https://127.0.0.1:8080
+      TEST_SERVER_URL: http://localhost:3000
+      TEST_CASHU_MINT_URL: http://127.0.0.1:3338
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -193,39 +207,39 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: npm ci
+      - name: Prepare application and database
+        run: |
+          npx prisma migrate deploy
+          npm run build
       - name: Start regtest Docker stack
-        run: npm run setup:regtest
-        env:
-          GRAFANA_PASSWORD: ci-regtest-only
-          POSTGRES_PASSWORD: ci-regtest-only
-          CASHU_PRIVATE_KEY: 0000000000000000000000000000000000000000000000000000000000000001
-          STACK_TIMEOUT: "180"
+        run: |
+          docker compose -f docker-compose.yml -f docker/docker-compose.regtest.yml up -d cashu-mint
+          bash scripts/wait-for-stack.sh
+          bash scripts/fund-regtest.sh
+      - name: Start application against regtest
+        shell: bash
+        run: |
+          docker cp sf-lnd:/root/.lnd/tls.cert "$RUNNER_TEMP/lnd.pem"
+          export NODE_EXTRA_CA_CERTS="$RUNNER_TEMP/lnd.pem"
+          echo "NODE_EXTRA_CA_CERTS=$NODE_EXTRA_CA_CERTS" >> "$GITHUB_ENV"
+          export LND_REST_URL="$TEST_LND_REST_URL" CASHU_MINT_URL="$TEST_CASHU_MINT_URL"
+          LND_MACAROON_HEX=$(docker exec sf-lnd cat /root/.lnd/data/chain/bitcoin/regtest/invoice.macaroon | xxd -p -c 100000)
+          test -n "$LND_MACAROON_HEX"
+          echo "::add-mask::$LND_MACAROON_HEX"
+          export LND_MACAROON_HEX
+          export NEXTAUTH_SECRET="$(openssl rand -hex 32)" MACAROON_ROOT_KEY="$(openssl rand -hex 32)"
+          npm start > "$RUNNER_TEMP/next.log" 2>&1 &
+          curl --retry 30 --retry-connrefused --retry-delay 2 -fsS "$TEST_SERVER_URL/api/health" |
+            jq -e '.env.valid and .services.db.ok and .services.mint.ok'
+          curl -fsS "$TEST_SERVER_URL/" -o /dev/null
+      - name: Run E2E tests
+        run: npm run test:e2e:required
       - name: Debug stack state (on failure)
         if: failure()
         run: |
-          docker compose -f docker-compose.yml -f docker/docker-compose.regtest.yml ps
-          echo "--- cashu-mint logs ---"
-          docker compose -f docker-compose.yml -f docker/docker-compose.regtest.yml logs cashu-mint --tail=50
-          echo "--- web logs ---"
-          docker compose -f docker-compose.yml -f docker/docker-compose.regtest.yml logs web --tail=50
-      - name: Wait for app health
-        run: |
-          for i in {1..60}; do
-            if curl -fsS http://localhost:3000/api/health > /dev/null; then
-              exit 0
-            fi
-            sleep 5
-          done
-          echo "App did not become healthy in time"
-          docker compose ps || true
-          docker compose logs --tail=200 || true
-          exit 1
-      - name: Run E2E tests
-        run: npm run test:e2e:required
-        env:
-          TEST_SERVER_URL: http://localhost:3000
-          TEST_LND_REST_URL: http://localhost:8080
-          TEST_CASHU_MINT_URL: http://localhost:3338
+          docker compose -f docker-compose.yml -f docker/docker-compose.regtest.yml ps -a
+          docker compose -f docker-compose.yml -f docker/docker-compose.regtest.yml logs --tail=50 cashu-mint lnd
+          tail -80 "$RUNNER_TEMP/next.log" || true
       - name: Run optional E2E tests (non-blocking)
         continue-on-error: true
         run: npm run test:e2e:optional
@@ -238,6 +252,12 @@ jobs:
     needs: [build-and-test]
     # Non-blocking until baselines are established
     continue-on-error: true
+    services:
+      postgres: *ci-postgres
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/arxmint_ci?schema=public
+      NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:54321
+      SUPABASE_SERVICE_ROLE_KEY: ci-local-only
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -248,22 +268,15 @@ jobs:
         run: npm ci
       - name: Generate Prisma client
         run: npx prisma generate
-      - name: Start dev server
-        run: npm run dev &
-        env:
-          DATABASE_URL: ""
-          NEXTAUTH_SECRET: ci-load-test-secret
-      - name: Wait for server
+      - name: Apply migrations and start dev server
+        shell: bash
         run: |
-          for i in {1..60}; do
-            if curl -fsS http://localhost:3000/api/health > /dev/null 2>&1; then
-              echo "Server ready"
-              exit 0
-            fi
-            sleep 3
-          done
-          echo "Server did not start in time"
-          exit 1
+          npx prisma migrate deploy
+          export NEXTAUTH_SECRET="$(openssl rand -hex 32)"
+          npm run dev > "$RUNNER_TEMP/next.log" 2>&1 &
+          trap 'tail -80 "$RUNNER_TEMP/next.log"' ERR
+          curl --retry 30 --retry-connrefused --retry-delay 2 -fsS http://localhost:3000/api/health |
+            jq -e '.env.valid and .services.db.ok'
       - name: Run smoke load test
         run: npm run test:load:smoke
 

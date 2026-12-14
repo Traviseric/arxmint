@@ -209,11 +209,19 @@ describe("Nostr NIP-98 Auth — failure modes", () => {
       return;
     }
 
-    const res = await fetch(AUTH_URL, {
+    const missingEvent = () => fetch(AUTH_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ pubkey: "no-event-here" }),
     });
+    // Five preceding auth requests can fill the one-minute test server window.
+    let res = await missingEvent();
+    if (res.status === 429) {
+      const delay = Number(res.headers.get("retry-after"));
+      assert.ok(delay > 0 && delay <= 60);
+      await new Promise(resolve => setTimeout(resolve, delay * 1000 + 100));
+      res = await missingEvent();
+    }
 
     assert.ok(
       res.status === 400 || res.status === 401 || res.status === 422,

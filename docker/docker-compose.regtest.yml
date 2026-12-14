@@ -40,6 +40,8 @@ services:
 
   # === LND — override to use regtest + local bitcoind ===
   lnd:
+    ports:
+      - "127.0.0.1:8080:8080"
     command: >
       lnd
       --bitcoin.active
@@ -67,6 +69,9 @@ services:
 
   # === Cashu Mint — override to use regtest macaroon path ===
   cashu-mint:
+    # The base image's default command is python3, not a server.
+    image: cashubtc/nutshell@sha256:05b536e0e3d6beee75417ece319a3f89a687d34cfb3cc12c6b19d253104b450e
+    command: ["poetry", "run", "mint"]
     environment:
       - MINT_BACKEND_BOLT11_SAT=LndRestWallet
       - MINT_LND_REST_ENDPOINT=https://lnd:8080
