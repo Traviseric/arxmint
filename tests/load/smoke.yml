@@ -2,30 +2,30 @@ config:
   target: "http://localhost:3000"
   phases:
     - duration: 30
-      arrivalRate: 10
+      # Ten requests per second, one checkout per client. Stay below the
+      # production limit of 60 checkout requests/minute for a single IP.
+      arrivalRate: 1
       name: "Smoke test"
+  plugins:
+    expect: {}
   defaults:
     headers:
       Content-Type: "application/json"
 
 scenarios:
-  - name: "Health check"
-    flow:
-      - get:
-          url: "/api/health"
-          expect:
-            - statusCode: 200
-
   - name: "Checkout smoke"
     flow:
       - post:
           url: "/api/checkout"
           json:
             merchantId: "test-merchant"
-            amount: 1000
-            currency: "sats"
+            amountSats: 1000
           expect:
-            - statusCode:
-                - 200
-                - 201
-                - 402
+            - statusCode: 200
+            - hasProperty: "sessionId"
+      - loop:
+          - get:
+              url: "/api/health"
+              expect:
+                - statusCode: 200
+        count: 9

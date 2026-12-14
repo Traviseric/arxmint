@@ -16,6 +16,17 @@ const LND_REST_URL = process.env.TEST_LND_REST_URL ?? "http://localhost:8080";
 let serverAvailable = false;
 let lndAvailable = false;
 
+function getLndInfo() {
+  const headers = new Headers();
+  if (process.env.TEST_LND_READONLY_HEX) {
+    assert.equal(LND_REST_URL, "https://127.0.0.1:8080");
+    headers.set("Grpc-Metadata-Macaroon", process.env.TEST_LND_READONLY_HEX);
+  }
+  return fetch(`${LND_REST_URL}/v1/getinfo`, {
+    headers, redirect: "error", signal: AbortSignal.timeout(3000),
+  });
+}
+
 // ── connectivity check ────────────────────────────────────────────────────────
 
 before(async () => {
@@ -33,7 +44,7 @@ before(async () => {
   }
 
   try {
-    const r = await fetch(`${LND_REST_URL}/v1/getinfo`, { signal: AbortSignal.timeout(2000) });
+    const r = await getLndInfo();
     lndAvailable = r.status < 500;
   } catch {
     lndAvailable = false;
@@ -171,7 +182,9 @@ describe("LND regtest connectivity", () => {
       return;
     }
 
-    const res = await fetch(`${LND_REST_URL}/v1/getinfo`);
-    assert.ok(res.status < 500, `LND /v1/getinfo returned ${res.status}`);
+    const res = await getLndInfo();
+    assert.equal(res.status, 200);
+    const info = await res.json();
+    assert.ok(info.chains.some((chain: { network: string }) => chain.network === "regtest"));
   });
 });

@@ -1,0 +1,15 @@
+# Loopback-only Supabase REST prefix for the disposable load test database.
+{
+    admin off
+}
+http://127.0.0.1:54321 {
+    bind 127.0.0.1
+    handle_path /rest/v1/* {
+        reverse_proxy 127.0.0.1:54322 {
+            header_up -Authorization
+            header_up -Apikey
+            header_up -Accept-Profile
+            header_up -Content-Profile
+        }
+    }
+}

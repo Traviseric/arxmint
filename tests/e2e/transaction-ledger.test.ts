@@ -40,17 +40,15 @@ describe("Transaction Ledger — API structure", () => {
     );
   });
 
-  test("GET /api/settlement returns a list or 401", async (t) => {
+  test("GET /api/settlement requires a sale ID", async (t) => {
     if (!serverAvailable) {
       t.skip("Server not running at localhost:3000");
       return;
     }
 
     const res = await fetch(`${BASE_URL}/api/settlement`);
-    assert.ok(
-      res.status === 200 || res.status === 401 || res.status === 403,
-      `Expected 200/401/403 from /api/settlement, got ${res.status}`
-    );
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error, /saleId/);
   });
 });
 
@@ -155,24 +153,12 @@ describe("Transaction Ledger — proof data privacy", () => {
       return;
     }
 
-    // This test verifies that if a transaction record is returned,
-    // it doesn't expose raw proof data (which would be a privacy violation)
-    const res = await fetch(`${BASE_URL}/api/settlement`);
-    if (res.status !== 200) {
-      assert.ok(
-        res.status === 401 || res.status === 403,
-        `Expected 200/401/403 from /api/settlement, got ${res.status}`
-      );
-      return;
-    }
-
-    const body = await res.json().catch(() => ({ items: [] }));
-    const items = body.items ?? body.transactions ?? (Array.isArray(body) ? body : []);
-
-    for (const item of items) {
-      assert.ok(!item.proofData, "Transaction record must not expose proofData field");
-      assert.ok(!item.proofs, "Transaction record must not expose raw proofs array");
-      assert.ok(!item.secret, "Transaction record must not expose proof secrets");
-    }
+    const res = await fetch(`${BASE_URL}/api/settlement?saleId=ci-sale`);
+    assert.equal(res.status, 200, "Seed the test DB with tests/e2e/settlement.sql");
+    const body = await res.json();
+    assert.equal(body.settlementId, "ci-settlement");
+    assert.equal(body.amount, 100);
+    assert.equal(body.status, "pending");
+    assert.deepEqual(Object.keys(body).sort(), ["amount", "createdAt", "settlementId", "status"]);
   });
 });

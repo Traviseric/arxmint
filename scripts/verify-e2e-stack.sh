@@ -11,6 +11,10 @@ check_http_code() {
   if [[ "$url" == https://* && -n "${NODE_EXTRA_CA_CERTS:-}" ]]; then
     ca=(--cacert "$NODE_EXTRA_CA_CERTS")
   fi
+  if [[ "$url" == "$TEST_LND_REST_URL/v1/getinfo" && -n "${TEST_LND_READONLY_HEX:-}" ]]; then
+    [[ "$url" == https://127.0.0.1:8080/* ]] || return 1
+    ca+=(-H "Grpc-Metadata-Macaroon: $TEST_LND_READONLY_HEX")
+  fi
   curl -sS "${ca[@]}" -o /dev/null -w "%{http_code}" "$url"
 }
 

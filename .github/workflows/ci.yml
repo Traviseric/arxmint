@@ -210,6 +210,7 @@ jobs:
       - name: Prepare application and database
         run: |
           npx prisma migrate deploy
+          psql "${DATABASE_URL%%\?*}" -v ON_ERROR_STOP=1 -f tests/e2e/settlement.sql
           npm run build
       - name: Start regtest Docker stack
         run: |
@@ -233,7 +234,13 @@ jobs:
             jq -e '.env.valid and .services.db.ok and .services.mint.ok'
           curl -fsS "$TEST_SERVER_URL/" -o /dev/null
       - name: Run E2E tests
-        run: npm run test:e2e:required
+        shell: bash
+        run: |
+          TEST_LND_READONLY_HEX=$(docker exec sf-lnd cat /root/.lnd/data/chain/bitcoin/regtest/readonly.macaroon | xxd -p -c 100000)
+          test -n "$TEST_LND_READONLY_HEX"
+          echo "::add-mask::$TEST_LND_READONLY_HEX"
+          export TEST_LND_READONLY_HEX
+          npm run test:e2e:required
       - name: Debug stack state (on failure)
         if: failure()
         run: |
@@ -268,17 +275,41 @@ jobs:
         run: npm ci
       - name: Generate Prisma client
         run: npx prisma generate
-      - name: Apply migrations and start dev server
+      - name: Prepare isolated checkout fixture
         shell: bash
         run: |
           npx prisma migrate deploy
+          db="${DATABASE_URL%%\?*}"
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/load/smoke.sql
+          docker run -d --network host --name smoke-rest \
+            -e PGRST_DB_URI="$db" -e PGRST_DB_ANON_ROLE=smoke_client -e PGRST_DB_SCHEMAS=smoke \
+            -e PGRST_SERVER_HOST=127.0.0.1 -e PGRST_SERVER_PORT=54322 postgrest/postgrest:v12.2.12
+          docker run -d --network host --name smoke-gateway \
+            -v "$PWD/tests/load/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2-alpine
+          curl --retry 15 --retry-connrefused --retry-delay 1 -fsS "$NEXT_PUBLIC_SUPABASE_URL/rest/v1/merchant_pledges" |
+            jq -e '.[0].id == "test-merchant" and .[0].checkout_enabled'
+      - name: Start dev server
+        shell: bash
+        run: |
           export NEXTAUTH_SECRET="$(openssl rand -hex 32)"
           npm run dev > "$RUNNER_TEMP/next.log" 2>&1 &
           trap 'tail -80 "$RUNNER_TEMP/next.log"' ERR
           curl --retry 30 --retry-connrefused --retry-delay 2 -fsS http://localhost:3000/api/health |
             jq -e '.env.valid and .services.db.ok'
       - name: Run smoke load test
-        run: npm run test:load:smoke
+        shell: bash
+        run: |
+          npm run test:load:smoke -- --output "$RUNNER_TEMP/smoke.json"
+          jq -e '.aggregate.counters | .["http.codes.200"] == 300 and .["vusers.failed"] == 0' "$RUNNER_TEMP/smoke.json"
+          saved=$(psql "${DATABASE_URL%%\?*}" -Atc "SELECT count(*) FROM smoke.checkout_sessions WHERE demo_mode AND amount_sats=1000 AND status='pending' AND merchant_id='test-merchant'")
+          echo "Demo checkouts persisted: $saved"
+          test "$saved" = 30
+      - name: Diagnose load test failure
+        if: failure()
+        run: |
+          docker logs --tail=30 smoke-rest || true
+          docker logs --tail=30 smoke-gateway || true
+          tail -50 "$RUNNER_TEMP/next.log" || true
 
   container-build:
     name: Container Build
