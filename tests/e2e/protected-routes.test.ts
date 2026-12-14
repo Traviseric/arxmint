@@ -24,45 +24,20 @@ before(async () => {
 // ── unauthenticated route protection ──────────────────────────────────────────
 
 describe("Route Protection — unauthenticated access", () => {
-  test("unauthenticated /wallet → redirect to /login or 401", async (t) => {
-    if (!serverAvailable) {
-      t.skip("Server not running at localhost:3000 — start with: npm run dev");
-      return;
-    }
-
-    const res = await fetch(`${BASE_URL}/wallet`, {
+  test("wallet balance is private without a merchant session", async () => {
+    const res = await fetch(`${BASE_URL}/api/merchant-dashboard/stats?merchantId=test-merchant`, {
       redirect: "manual",
     });
-
-    assert.ok(
-      res.status === 302 || res.status === 307 || res.status === 308 ||
-      res.status === 401 || res.status === 403 || res.status === 200,
-      `Wallet route should redirect unauthenticated users or return 200, got ${res.status}`
-    );
-
-    if (res.status >= 300 && res.status < 400) {
-      const location = res.headers.get("location") ?? "";
-      assert.ok(
-        location.length > 0,
-        "Redirect response must include Location header"
-      );
-    }
+    assert.equal(res.status, 401);
+    assert.deepEqual(await res.json(), {
+      error: { code: "MERCHANT_AUTH_REQUIRED", message: "Merchant login is required." },
+    });
   });
 
-  test("unauthenticated /dashboard → redirect or 401", async (t) => {
-    if (!serverAvailable) {
-      t.skip("Server not running at localhost:3000");
-      return;
-    }
-
-    const res = await fetch(`${BASE_URL}/dashboard`, {
-      redirect: "manual",
-    });
-
-    assert.ok(
-      res.status >= 200 && res.status < 500,
-      `Dashboard route returned unexpected status ${res.status}`
-    );
+  test("the dashboard exposes the wallet tab", async () => {
+    const res = await fetch(`${BASE_URL}/dashboard`, { redirect: "manual" });
+    assert.equal(res.status, 200);
+    assert.match(await res.text(), /id="tab-wallet"/);
   });
 
   test("unauthenticated API endpoints return 401 or 403", async (t) => {

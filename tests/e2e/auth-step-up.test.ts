@@ -65,28 +65,14 @@ describe("Step-up Re-authentication", () => {
     );
   });
 
-  test("2.3: protected route /wallet redirects unauthenticated users", async (t) => {
-    if (!serverAvailable) {
-      t.skip("Server not running at localhost:3000");
-      return;
-    }
-
-    const res = await fetch(`${BASE_URL}/wallet`, {
-      redirect: "manual", // Don't follow redirects — we want to see the redirect itself
+  test("2.3: wallet settings require a merchant session", async () => {
+    const res = await fetch(`${BASE_URL}/api/merchant-dashboard/settings?merchantId=test-merchant`, {
+      redirect: "manual",
     });
-
-    assert.ok(
-      res.status === 302 || res.status === 307 || res.status === 401 || res.status === 200,
-      `Wallet route: expected redirect or 200, got ${res.status}`
-    );
-    // If it's a redirect, verify it's going to login
-    if (res.status === 302 || res.status === 307) {
-      const location = res.headers.get("location") ?? "";
-      assert.ok(
-        location.includes("login") || location.includes("auth") || location.includes("/"),
-        `Redirect should go to login page, got: ${location}`
-      );
-    }
+    assert.equal(res.status, 401);
+    assert.deepEqual(await res.json(), {
+      error: { code: "MERCHANT_AUTH_REQUIRED", message: "Merchant login is required." },
+    });
   });
 });
 
